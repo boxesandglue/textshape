@@ -18,6 +18,7 @@ type tableRecord struct {
 
 // ParseFont parses an OpenType font from data.
 // For TrueType Collections (.ttc) or DFONTs, use index to select a font.
+// WOFF and WOFF2 files are decompressed to an sfnt first.
 func ParseFont(data []byte, index int) (*Font, error) {
 	if len(data) < 12 {
 		return nil, ErrInvalidFont
@@ -32,6 +33,22 @@ func ParseFont(data []byte, index int) (*Font, error) {
 	}
 	if magic == 0x00000100 { // DFONT resource data offset
 		return parseDfont(data, index)
+	}
+	if magic == tagWOFF || magic == tagWOFF2 {
+		if index != 0 {
+			return nil, ErrInvalidFont
+		}
+		var sfnt []byte
+		var err error
+		if magic == tagWOFF {
+			sfnt, err = decodeWOFF(data)
+		} else {
+			sfnt, err = decodeWOFF2(data)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return parseOffsetTable(sfnt, 0, 0)
 	}
 
 	// Single font
