@@ -1577,6 +1577,12 @@ func (s *Shaper) Shape(buf *Buffer, features []Feature) {
 	// HarfBuzz equivalent: hb_buffer_guess_segment_properties() in hb-buffer.cc
 	buf.GuessSegmentProperties()
 
+	// Save the original direction: ensureNativeDirection may flip it, the
+	// mirroring in rotateChars needs the original one, and the buffer
+	// leaves Shape with it.
+	// HarfBuzz equivalent: hb-ot-shape.cc:1174 (hb_ot_shape_internal)
+	targetDirection := buf.Direction
+
 	// Step 1.1: Resolve language candidates against font's GSUB table
 	// HarfBuzz equivalent: hb_ot_layout_table_select_script() tries multiple language tags
 	if len(buf.LanguageCandidates) > 1 && s.gsub != nil {
@@ -1619,7 +1625,7 @@ func (s *Shaper) Shape(buf *Buffer, features []Feature) {
 	// HarfBuzz equivalent: hb_ot_rotate_chars() in hb-ot-shape.cc:655-684
 	// For RTL text, replace codepoints with their bidi mirrors if the font has
 	// a glyph for the mirrored codepoint. Otherwise, set the rtlm feature mask.
-	s.rotateChars(buf)
+	s.rotateChars(buf, targetDirection)
 
 	// Step 4: Dispatch to the appropriate shaping function based on shaper
 	// HarfBuzz: Uses function pointers in hb_ot_shaper_t
@@ -1680,6 +1686,9 @@ func (s *Shaper) Shape(buf *Buffer, features []Feature) {
 	// Step 4: Handle default ignorables (after all shaping)
 	// HarfBuzz: hb-ot-shape.cc:828-851 (hb_ot_hide_default_ignorables)
 	s.hideDefaultIgnorables(buf)
+
+	// HarfBuzz equivalent: hb-ot-shape.cc:1201 (hb_ot_shape_internal)
+	buf.Direction = targetDirection
 }
 
 // ensureNativeDirection ensures the buffer direction matches the script's native
@@ -2284,10 +2293,15 @@ func (s *Shaper) reverseRange(buf *Buffer, start, end int) {
 // For backward directions: apply bidi mirroring.
 // For vertical directions: apply vertical forms substitution.
 // BTT gets both treatments.
-func (s *Shaper) rotateChars(buf *Buffer) {
+//
+// Both depend on the target direction, the one the buffer had before
+// ensureNativeDirection: Latin text shaped right to left (a bidi override)
+// is flipped to the native left-to-right, and its brackets are mirrored all
+// the same.
+func (s *Shaper) rotateChars(buf *Buffer, targetDirection Direction) {
 	// Apply bidi mirroring for backward directions (RTL, BTT)
 	// HarfBuzz: HB_DIRECTION_IS_BACKWARD = (dir & 1) != 0
-	isBackward := buf.Direction == DirectionRTL || buf.Direction == DirectionBTT
+	isBackward := targetDirection == DirectionRTL || targetDirection == DirectionBTT
 	if isBackward {
 		for i := range buf.Info {
 			mirrored, ok := bidiMirrorTable[buf.Info[i].Codepoint]
@@ -2304,7 +2318,7 @@ func (s *Shaper) rotateChars(buf *Buffer) {
 
 	// Apply vertical forms for vertical directions (TTB, BTT)
 	// HarfBuzz: hb-ot-shape.cc:676-685
-	if buf.Direction.IsVertical() {
+	if targetDirection.IsVertical() {
 		for i := range buf.Info {
 			if vf, ok := verticalFormsTable[buf.Info[i].Codepoint]; ok {
 				if s.cmap != nil {
