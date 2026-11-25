@@ -446,3 +446,31 @@ func (f *Face) GlyphExtents(gid GlyphID) (GlyphBBox, bool) {
 		YMax: int16(math.Round(float64(maxY))),
 	}, true
 }
+
+// GlyphHasInk reports whether the glyph paints anything: COLRv0 layers, a
+// color bitmap (sbix, CBDT), an SVG document, or an outline whose bounding
+// box has an area. A space usually has none, but some fonts draw one, such
+// as color fonts whose stripes run through the word spaces. Several fonts
+// (Arial, Times New Roman) give their space a contour without area, so the
+// outline counts by its extent, not by its number of contours.
+//
+// HarfBuzz has no single equivalent. It combines the accessors a renderer
+// asks before it paints a glyph: hb_ot_color_glyph_get_layers
+// (hb-ot-color.cc:265), hb_ot_color_glyph_reference_png
+// (hb-ot-color.cc:417), hb_ot_color_glyph_reference_svg
+// (hb-ot-color.cc:374) and hb_font_get_glyph_extents (hb-font.cc:1487).
+func (f *Face) GlyphHasInk(gid GlyphID) bool {
+	if fnt := f.Font; fnt != nil {
+		if len(fnt.GlyphColorLayers(gid)) > 0 {
+			return true
+		}
+		if fnt.HasColorPNG() && fnt.GlyphColorPNG(gid, 0) != nil {
+			return true
+		}
+		if fnt.HasColorSVG() && fnt.GlyphColorSVG(gid) != nil {
+			return true
+		}
+	}
+	bb, ok := f.GlyphExtents(gid)
+	return ok && bb.XMax > bb.XMin && bb.YMax > bb.YMin
+}
