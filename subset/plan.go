@@ -24,6 +24,35 @@ type Plan struct {
 	// glyphSet contains all old glyph IDs to retain.
 	glyphSet map[ot.GlyphID]bool
 
+	// glyphSetGSUB contains the glyphs reached through cmap, the requested
+	// glyph IDs and the GSUB closure, before composite glyphs are added
+	// (plan->_glyphset_gsub). The layout tables are subset against it.
+	glyphSetGSUB map[ot.GlyphID]bool
+
+	// glyphMapGSUB is glyphMap restricted to glyphSetGSUB.
+	glyphMapGSUB map[ot.GlyphID]ot.GlyphID
+
+	// Layout plan (nil when the table is absent or dropped).
+	gsubTable *layoutTable
+	gposTable *layoutTable
+	gsubPlan  *layoutPlan
+	gposPlan  *layoutPlan
+
+	// usedMarkSetsMap maps old to new GDEF mark glyph set indices.
+	usedMarkSetsMap map[int]int
+
+	// layoutVariationIdxDeltaMap maps the variation indices of the GDEF
+	// and GPOS Device tables to their new index and the delta to add when
+	// instancing (plan->layout_variation_idx_delta_map).
+	// gdefVarStoreInnerMaps holds, per VarData of the GDEF
+	// ItemVariationStore, the retained old inner indices in ascending
+	// order; the position is the new inner index
+	// (plan->gdef_varstore_inner_maps). hasGDEFVarStore tells whether the
+	// subset GDEF keeps its variation store; GDEF is subset before GPOS.
+	layoutVariationIdxDeltaMap map[uint32]varIdxDelta
+	gdefVarStoreInnerMaps      [][]uint16
+	hasGDEFVarStore            bool
+
 	// Parsed tables (cached for subsetting)
 	cmap *ot.Cmap
 	gdef *ot.GDEF
@@ -47,6 +76,12 @@ type Plan struct {
 
 	// numOutputGlyphs is the number of glyphs in the output font.
 	numOutputGlyphs int
+
+	// nameIDs are the name IDs to keep: the input's plus those referenced
+	// by STAT, fvar and the retained layout features (plan->name_ids),
+	// inverted like Input.nameIDs.
+	nameIDs         map[uint16]bool
+	nameIDsInverted bool
 }
 
 // CreatePlan creates a subset plan from a font and input configuration.
@@ -58,6 +93,9 @@ func CreatePlan(font *ot.Font, input *Input) (*Plan, error) {
 		reverseMap: make(map[ot.GlyphID]ot.GlyphID),
 		unicodeMap: make(map[rune]ot.GlyphID),
 		glyphSet:   make(map[ot.GlyphID]bool),
+
+		glyphSetGSUB: make(map[ot.GlyphID]bool),
+		glyphMapGSUB: make(map[ot.GlyphID]ot.GlyphID),
 	}
 
 	// Parse required tables
@@ -71,10 +109,25 @@ func CreatePlan(font *ot.Font, input *Input) (*Plan, error) {
 	// Create glyph mapping
 	p.createGlyphMapping()
 
+	if !p.shouldDropTable(ot.TagGDEF) {
+		p.remapUsedMarkSets()
+	}
+
 	// Compute instanced advances if axes are pinned
 	if input.HasPinnedAxes() {
 		p.computeInstancedAdvances()
 	}
+
+	// HarfBuzz collects the variation indices at the end of
+	// _populate_gids_to_retain; here they need the normalized
+	// coordinates, which computeInstancedAdvances sets.
+	if !p.shouldDropTable(ot.TagGDEF) {
+		p.collectLayoutVariationIndices()
+	}
+
+	// HarfBuzz runs _nameid_closure inside _populate_gids_to_retain; it
+	// needs all_axes_pinned, known here after computeInstancedAdvances.
+	p.nameIDClosure()
 
 	return p, nil
 }
@@ -103,12 +156,28 @@ func (p *Plan) parseTables() error {
 	if p.source.HasTable(ot.TagGSUB) {
 		data, _ := p.source.TableData(ot.TagGSUB)
 		p.gsub, _ = ot.ParseGSUB(data)
+		if p.gsub != nil {
+			if t := parseLayoutTable(ot.TagGSUB, data); t != nil {
+				t.featureVars = p.gsub.GetFeatureVariations()
+				t.lookupIntersects = gsubLookupIntersects(p.gsub)
+				t.lookupContexts = gsubLookupContexts(p.gsub)
+				p.gsubTable = t
+			}
+		}
 	}
 
 	// Parse GPOS (optional)
 	if p.source.HasTable(ot.TagGPOS) {
 		data, _ := p.source.TableData(ot.TagGPOS)
 		p.gpos, _ = ot.ParseGPOS(data)
+		if p.gpos != nil {
+			if t := parseLayoutTable(ot.TagGPOS, data); t != nil {
+				t.featureVars = p.gpos.GetFeatureVariations()
+				t.lookupIntersects = gposLookupIntersects(p.gpos)
+				t.lookupContexts = gposLookupContexts(p.gpos)
+				p.gposTable = t
+			}
+		}
 	}
 
 	// Parse hmtx (optional)
@@ -149,32 +218,49 @@ func (p *Plan) parseTables() error {
 }
 
 // computeGlyphClosure computes all glyphs that need to be retained.
+// HarfBuzz equivalent: hb-subset-plan.cc:439-509 (_populate_gids_to_retain)
+// and :352-362 (requested glyph IDs). Not ported: variation selector
+// glyphs of cmap 14, MATH, COLR and CFF seac closures.
 func (p *Plan) computeGlyphClosure() {
-	// Always keep .notdef (GID 0)
-	p.glyphSet[0] = true
+	numGlyphs := p.source.NumGlyphs()
 
-	// Add glyphs for requested Unicode codepoints
+	// Requested glyph IDs that exist in the font
+	for gid := range p.input.glyphs {
+		if int(gid) < numGlyphs {
+			p.glyphSetGSUB[gid] = true
+		}
+	}
+
+	p.glyphSetGSUB[0] = true // .notdef
+
+	// cmap closure
 	if p.cmap != nil {
 		for cp := range p.input.unicodes {
 			if gid, ok := p.cmap.Lookup(ot.Codepoint(cp)); ok {
-				p.glyphSet[gid] = true
+				p.glyphSetGSUB[gid] = true
 			}
 		}
 	}
 
-	// Add explicitly requested glyphs
-	for gid := range p.input.glyphs {
+	// GSUB closure and GSUB/GPOS lookups, features and language systems
+	p.layoutPopulateGidsToRetain()
+	removeInvalidGIDs(p.glyphSetGSUB, numGlyphs)
+
+	// Add the components of composite glyphs.
+	for gid := range p.glyphSetGSUB {
 		p.glyphSet[gid] = true
 	}
-
-	// Compute composite glyph closure (components)
 	p.computeCompositeGlyphClosure()
+	removeInvalidGIDs(p.glyphSet, numGlyphs)
+}
 
-	// Compute GSUB closure (unless disabled or layout tables are dropped)
-	// Skip closure if FlagNoLayoutClosure is set OR if FlagDropLayoutTables is set
-	// (no point adding glyphs reachable only via GSUB if GSUB won't be in the output)
-	if p.input.Flags&FlagNoLayoutClosure == 0 && p.input.Flags&FlagDropLayoutTables == 0 {
-		p.computeGSUBClosure()
+// removeInvalidGIDs removes glyph IDs not in the font.
+// HarfBuzz equivalent: hb-subset-plan.cc:177-182 (_remove_invalid_gids)
+func removeInvalidGIDs(glyphs map[ot.GlyphID]bool, numGlyphs int) {
+	for gid := range glyphs {
+		if int(gid) >= numGlyphs {
+			delete(glyphs, gid)
+		}
 	}
 }
 
@@ -205,96 +291,6 @@ func (p *Plan) computeCompositeGlyphClosure() {
 	}
 }
 
-// computeGSUBClosure adds glyphs reachable through GSUB substitutions.
-func (p *Plan) computeGSUBClosure() {
-	if p.gsub == nil {
-		return
-	}
-
-	// Iterate until no new glyphs are added
-	for {
-		added := false
-
-		// Check each lookup
-		for i := 0; i < p.gsub.NumLookups(); i++ {
-			lookup := p.gsub.GetLookup(i)
-			if lookup == nil {
-				continue
-			}
-
-			// Get glyphs produced by this lookup for our current glyph set
-			newGlyphs := p.getGSUBLookupOutputGlyphs(lookup)
-			for gid := range newGlyphs {
-				if !p.glyphSet[gid] {
-					p.glyphSet[gid] = true
-					added = true
-				}
-			}
-		}
-
-		if !added {
-			break
-		}
-	}
-}
-
-// getGSUBLookupOutputGlyphs returns output glyphs for a lookup given current glyph set.
-func (p *Plan) getGSUBLookupOutputGlyphs(lookup *ot.GSUBLookup) map[ot.GlyphID]bool {
-	result := make(map[ot.GlyphID]bool)
-
-	for _, subtable := range lookup.Subtables() {
-		switch st := subtable.(type) {
-		case *ot.SingleSubst:
-			// Single substitution: if input glyph is in set, add output
-			for inGlyph, outGlyph := range st.Mapping() {
-				if p.glyphSet[inGlyph] {
-					result[outGlyph] = true
-				}
-			}
-
-		case *ot.MultipleSubst:
-			// Multiple substitution: if input glyph is in set, add all outputs
-			for inGlyph, outGlyphs := range st.Mapping() {
-				if p.glyphSet[inGlyph] {
-					for _, g := range outGlyphs {
-						result[g] = true
-					}
-				}
-			}
-
-		case *ot.LigatureSubst:
-			// Ligature: if ALL input glyphs are in set, add ligature glyph
-			for _, ligSet := range st.LigatureSets() {
-				for _, lig := range ligSet {
-					// Check if all components are in glyph set
-					allPresent := true
-					for _, comp := range lig.Components {
-						if !p.glyphSet[comp] {
-							allPresent = false
-							break
-						}
-					}
-					if allPresent {
-						result[lig.LigGlyph] = true
-					}
-				}
-			}
-
-		case *ot.AlternateSubst:
-			// Alternate: if input glyph is in set, add all alternates
-			for inGlyph, alternates := range st.Mapping() {
-				if p.glyphSet[inGlyph] {
-					for _, alt := range alternates {
-						result[alt] = true
-					}
-				}
-			}
-		}
-	}
-
-	return result
-}
-
 // createGlyphMapping creates the old->new glyph ID mapping.
 func (p *Plan) createGlyphMapping() {
 	if p.input.Flags&FlagRetainGIDs != 0 {
@@ -303,6 +299,13 @@ func (p *Plan) createGlyphMapping() {
 	} else {
 		// Compact mapping (remove gaps)
 		p.createCompactMapping()
+	}
+
+	// HarfBuzz equivalent: hb-subset-plan.cc (_create_glyph_map_gsub)
+	for gid := range p.glyphSetGSUB {
+		if newGID, ok := p.glyphMap[gid]; ok {
+			p.glyphMapGSUB[gid] = newGID
+		}
 	}
 
 	// Build unicode->new GID mapping

@@ -17,9 +17,21 @@ type Input struct {
 	// PassThroughTables specifies tables to copy unchanged.
 	passThroughTables map[ot.Tag]bool
 
-	// LayoutFeatures specifies OpenType features to retain.
-	// If empty, all features are retained.
-	layoutFeatures map[ot.Tag]bool
+	// layoutFeatures and layoutScripts are tag sets. When the matching
+	// *Inverted field is true, the set lists the tags to drop and every
+	// other tag is retained (HarfBuzz represents "all" as an inverted
+	// hb_set_t).
+	layoutFeatures         map[ot.Tag]bool
+	layoutFeaturesInverted bool
+	layoutScripts          map[ot.Tag]bool
+	layoutScriptsInverted  bool
+
+	// nameIDs and nameLanguages select the name records to keep, with the
+	// same inverted representation as layoutFeatures.
+	nameIDs               map[uint16]bool
+	nameIDsInverted       bool
+	nameLanguages         map[uint16]bool
+	nameLanguagesInverted bool
 
 	// pinnedAxes maps axis tags to pinned values (design-space coordinates).
 	// When axes are pinned, the font is instanced (variation tables removed).
@@ -54,18 +66,76 @@ const (
 	// FlagDropLayoutTables excludes GSUB/GPOS/GDEF tables from output.
 	// Use this for PDF embedding where shaping is already done.
 	FlagDropLayoutTables
+
+	// FlagNameLegacy keeps name records in non-Unicode encodings (for
+	// example Macintosh Roman), like hb-subset --name-legacy.
+	FlagNameLegacy
 )
 
 // NewInput creates a new subset input configuration.
 func NewInput() *Input {
-	return &Input{
+	input := &Input{
 		unicodes:          make(map[rune]bool),
 		glyphs:            make(map[ot.GlyphID]bool),
 		dropTables:        make(map[ot.Tag]bool),
 		passThroughTables: make(map[ot.Tag]bool),
-		layoutFeatures:    make(map[ot.Tag]bool),
+		layoutFeatures:    make(map[ot.Tag]bool, len(defaultLayoutFeatures)),
+		layoutScripts:     make(map[ot.Tag]bool),
 		pinnedAxes:        make(map[ot.Tag]float32),
+		nameIDs:           make(map[uint16]bool),
+		nameLanguages:     map[uint16]bool{0x0409: true},
 	}
+	for _, f := range defaultLayoutFeatures {
+		input.layoutFeatures[ot.MakeTag(f[0], f[1], f[2], f[3])] = true
+	}
+	// Default to all scripts.
+	input.layoutScriptsInverted = true
+	// HarfBuzz equivalent: hb-subset-input.cc:43-44 (name IDs 0-6,
+	// language 0x0409 = English (United States), Windows platform)
+	for id := uint16(0); id <= 6; id++ {
+		input.nameIDs[id] = true
+	}
+	return input
+}
+
+// defaultLayoutFeatures are the features retained unless the caller
+// changes the feature set: the features the shapers use, not optional
+// typographic features such as ss01 or dlig.
+//
+// HarfBuzz equivalent: hb-subset-input.cc:81-186 (default_layout_features)
+var defaultLayoutFeatures = []string{
+	// default shaper
+	// common
+	"rvrn", "ccmp", "liga", "locl", "mark", "mkmk", "rlig",
+	// fractions
+	"frac", "numr", "dnom",
+	// horizontal
+	"calt", "clig", "curs", "kern", "rclt",
+	// vertical
+	"valt", "vert", "vkrn", "vpal", "vrt2",
+	// ltr
+	"ltra", "ltrm",
+	// rtl
+	"rtla", "rtlm",
+	// random
+	"rand",
+	// justify
+	"jalt",
+	// East Asian spacing
+	"chws", "vchw", "halt", "vhal", "palt",
+	// private
+	"Harf", "HARF", "Buzz", "BUZZ",
+	// shapers
+	// arabic
+	"init", "medi", "fina", "isol", "med2", "fin2", "fin3", "cswh", "mset", "stch",
+	// hangul
+	"ljmo", "vjmo", "tjmo",
+	// tibetan
+	"abvs", "blws", "abvm", "blwm",
+	// indic
+	"nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "half", "abvf", "pstf",
+	"cfar", "vatu", "cjct", "init", "pres", "abvs", "blws", "psts", "haln",
+	"dist", "abvm", "blwm",
 }
 
 // AddUnicode adds a Unicode codepoint to retain.
@@ -116,10 +186,119 @@ func (i *Input) PassThroughTable(tag ot.Tag) {
 	i.passThroughTables[tag] = true
 }
 
-// KeepFeature marks an OpenType feature to retain.
-// If no features are specified, all features are retained.
+// KeepFeature adds an OpenType feature to the retained features. By
+// default only the features the shapers use are retained (see
+// defaultLayoutFeatures); KeepFeature adds to that list, like
+// hb-subset --layout-features+=tag.
 func (i *Input) KeepFeature(tag ot.Tag) {
-	i.layoutFeatures[tag] = true
+	if i.layoutFeaturesInverted {
+		delete(i.layoutFeatures, tag)
+	} else {
+		i.layoutFeatures[tag] = true
+	}
+}
+
+// DropFeature removes an OpenType feature from the retained features,
+// like hb-subset --layout-features-=tag.
+func (i *Input) DropFeature(tag ot.Tag) {
+	if i.layoutFeaturesInverted {
+		i.layoutFeatures[tag] = true
+	} else {
+		delete(i.layoutFeatures, tag)
+	}
+}
+
+// SetLayoutFeatures replaces the retained features with tags, like
+// hb-subset --layout-features=tag,tag. Without tags no feature is
+// retained.
+func (i *Input) SetLayoutFeatures(tags ...ot.Tag) {
+	i.layoutFeatures = make(map[ot.Tag]bool, len(tags))
+	i.layoutFeaturesInverted = false
+	for _, tag := range tags {
+		i.layoutFeatures[tag] = true
+	}
+}
+
+// KeepAllFeatures retains every OpenType feature of the font, like
+// hb-subset --layout-features=*.
+func (i *Input) KeepAllFeatures() {
+	i.layoutFeatures = make(map[ot.Tag]bool)
+	i.layoutFeaturesInverted = true
+}
+
+// SetLayoutScripts restricts the retained scripts to tags, like
+// hb-subset --layout-scripts=tag,tag. By default all scripts are retained.
+func (i *Input) SetLayoutScripts(tags ...ot.Tag) {
+	i.layoutScripts = make(map[ot.Tag]bool, len(tags))
+	i.layoutScriptsInverted = false
+	for _, tag := range tags {
+		i.layoutScripts[tag] = true
+	}
+}
+
+// KeepAllScripts retains every script of the font (the default).
+func (i *Input) KeepAllScripts() {
+	i.layoutScripts = make(map[ot.Tag]bool)
+	i.layoutScriptsInverted = true
+}
+
+// KeepNameID adds name IDs to the retained name records. By default name
+// IDs 0 to 6 are retained (copyright, family, subfamily, unique ID, full
+// name, version, PostScript name), plus the IDs the retained layout
+// features and the STAT and fvar tables reference.
+func (i *Input) KeepNameID(ids ...uint16) {
+	for _, id := range ids {
+		if i.nameIDsInverted {
+			delete(i.nameIDs, id)
+		} else {
+			i.nameIDs[id] = true
+		}
+	}
+}
+
+// SetNameIDs replaces the retained name IDs, like hb-subset
+// --name-IDs=id,id. The IDs referenced by retained layout features and
+// by STAT and fvar are still added.
+func (i *Input) SetNameIDs(ids ...uint16) {
+	i.nameIDs = make(map[uint16]bool, len(ids))
+	i.nameIDsInverted = false
+	i.KeepNameID(ids...)
+}
+
+// KeepAllNameIDs retains every name ID, like hb-subset --name-IDs=*.
+func (i *Input) KeepAllNameIDs() {
+	i.nameIDs = make(map[uint16]bool)
+	i.nameIDsInverted = true
+}
+
+// SetNameLanguages replaces the retained name language IDs, like
+// hb-subset --name-languages=id,id. The default is 0x0409 (English,
+// Windows platform).
+func (i *Input) SetNameLanguages(ids ...uint16) {
+	i.nameLanguages = make(map[uint16]bool, len(ids))
+	i.nameLanguagesInverted = false
+	for _, id := range ids {
+		i.nameLanguages[id] = true
+	}
+}
+
+// KeepAllNameLanguages retains name records of every language, like
+// hb-subset --name-languages=*.
+func (i *Input) KeepAllNameLanguages() {
+	i.nameLanguages = make(map[uint16]bool)
+	i.nameLanguagesInverted = true
+}
+
+// ShouldKeepNameID returns true if name records with this name ID are
+// retained by the input (before the plan adds referenced IDs).
+func (i *Input) ShouldKeepNameID(id uint16) bool {
+	return i.nameIDs[id] != i.nameIDsInverted
+}
+
+// ShouldKeepNameLanguage returns true if name records with this language
+// ID are retained.
+func (i *Input) ShouldKeepNameLanguage(id uint16) bool {
+	return i.nameLanguages[id] != i.nameLanguagesInverted
 }
 
 // Unicodes returns the set of Unicode codepoints to retain.
@@ -142,17 +321,14 @@ func (i *Input) ShouldPassThrough(tag ot.Tag) bool {
 	return i.passThroughTables[tag]
 }
 
-// HasLayoutFeatures returns true if specific features were requested.
-func (i *Input) HasLayoutFeatures() bool {
-	return len(i.layoutFeatures) > 0
-}
-
 // ShouldKeepFeature returns true if the feature should be retained.
 func (i *Input) ShouldKeepFeature(tag ot.Tag) bool {
-	if len(i.layoutFeatures) == 0 {
-		return true // Keep all if none specified
-	}
-	return i.layoutFeatures[tag]
+	return i.layoutFeatures[tag] != i.layoutFeaturesInverted
+}
+
+// ShouldKeepScript returns true if the script should be retained.
+func (i *Input) ShouldKeepScript(tag ot.Tag) bool {
+	return i.layoutScripts[tag] != i.layoutScriptsInverted
 }
 
 // --- Variation Axis Pinning (Instancing) ---

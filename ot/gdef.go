@@ -31,7 +31,10 @@ type GDEF struct {
 
 	// Mark glyph sets (version >= 1.2, optional)
 	markGlyphSetsDef *MarkGlyphSetsDef
-	data             []byte
+
+	// Item variation store (version >= 1.3, optional)
+	varStore *ItemVariationStore
+	data     []byte
 
 	// Version (major.minor)
 	versionMajor uint16
@@ -57,10 +60,11 @@ type LigGlyph struct {
 
 // CaretValue represents a caret position within a ligature.
 type CaretValue struct {
+	device     *Device // Format 3: Device or VariationIndex table, nil for a null offset
 	format     uint16
-	coordinate int16  // Format 1: X or Y coordinate
+	coordinate int16  // Format 1 and 3: X or Y coordinate
 	pointIndex uint16 // Format 2: contour point index
-	// Format 3: coordinate + Device table (not fully implemented)
+	null       bool   // the CaretValue offset is null
 }
 
 // MarkGlyphSetsDef contains mark glyph set definitions.
@@ -97,6 +101,16 @@ func ParseGDEF(data []byte) (*GDEF, error) {
 	var markGlyphSetsDefOffset int
 	if versionMinor >= 2 && len(data) >= 14 {
 		markGlyphSetsDefOffset = int(binary.BigEndian.Uint16(data[12:]))
+	}
+
+	// Parse the ItemVariationStore (version >= 1.3). A store that does not
+	// parse counts as a null offset, like a neutered offset in HarfBuzz.
+	if versionMinor >= 3 && len(data) >= 18 {
+		if off := int(binary.BigEndian.Uint32(data[14:])); off != 0 && off < len(data) {
+			if vs, err := parseItemVariationStore(data[off:]); err == nil {
+				gdef.varStore = vs
+			}
+		}
 	}
 
 	// Parse GlyphClassDef
@@ -243,6 +257,10 @@ func parseLigCaretList(data []byte, offset int) (*LigCaretList, error) {
 		// Parse CaretValue tables
 		for j := 0; j < caretCount; j++ {
 			caretOffset := int(binary.BigEndian.Uint16(data[lgOff+2+j*2:]))
+			if caretOffset == 0 {
+				lcl.ligGlyphs[i].caretValues[j] = CaretValue{null: true}
+				continue
+			}
 			cvOff := lgOff + caretOffset
 			if cvOff+4 > len(data) {
 				return nil, ErrInvalidOffset
@@ -258,7 +276,11 @@ func parseLigCaretList(data []byte, offset int) (*LigCaretList, error) {
 				cv.pointIndex = binary.BigEndian.Uint16(data[cvOff+2:])
 			case 3:
 				cv.coordinate = int16(binary.BigEndian.Uint16(data[cvOff+2:]))
-				// Device table offset at cvOff+4 (not fully implemented)
+				if cvOff+6 <= len(data) {
+					if devOff := int(binary.BigEndian.Uint16(data[cvOff+4:])); devOff != 0 {
+						cv.device = parseDevice(data, cvOff+devOff, nil)
+					}
+				}
 			}
 
 			lcl.ligGlyphs[i].caretValues[j] = cv
@@ -448,4 +470,16 @@ func (cv *CaretValue) PointIndex() uint16 {
 // Format returns the CaretValue format (1, 2, or 3).
 func (cv *CaretValue) Format() uint16 {
 	return cv.format
+}
+
+// Device returns the Device or VariationIndex table of a format 3
+// CaretValue, nil when there is none.
+func (cv *CaretValue) Device() *Device {
+	return cv.device
+}
+
+// IsNull reports whether the LigGlyph stores a null offset for this
+// CaretValue.
+func (cv *CaretValue) IsNull() bool {
+	return cv.null
 }

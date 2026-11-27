@@ -926,9 +926,15 @@ func parseContextFormat2(data []byte, offset int, gsub *GSUB) (*ContextSubst, er
 		return nil, err
 	}
 
-	classDef, err := ParseClassDef(data, offset+classDefOff)
-	if err != nil {
-		return nil, err
+	// A null ClassDef offset means all glyphs are class 0, like for
+	// ChainContext format 2 (HarfBuzz: Null (ClassDef)).
+	classDef := &ClassDef{}
+	if classDefOff != 0 {
+		var err error
+		classDef, err = ParseClassDef(data, offset+classDefOff)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	cs := &ContextSubst{

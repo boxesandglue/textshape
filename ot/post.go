@@ -240,3 +240,23 @@ func (p *PostTable) GetGlyphFromName(name string) (GlyphID, bool) {
 	// Version 3.0 or other: No names
 	return 0, false
 }
+
+// GlyphNameIndex returns the glyphNameIndex entry of a version 2.0 table,
+// 0 for a glyph outside the array (Null) or another version.
+func (p *PostTable) GlyphNameIndex(glyph GlyphID) uint16 {
+	if int(glyph) >= len(p.glyphNameIndex) {
+		return 0
+	}
+	return p.glyphNameIndex[glyph]
+}
+
+// StandardGlyphNameIndex returns the index of name among the 258 standard
+// Macintosh glyph names, or -1.
+func StandardGlyphNameIndex(name string) int {
+	for i, n := range macRomanNames {
+		if n == name {
+			return i
+		}
+	}
+	return -1
+}

@@ -1,700 +1,296 @@
 package subset
 
 import (
-	"encoding/binary"
 	"sort"
 
 	"github.com/boxesandglue/textshape/ot"
 )
 
-// subsetGSUB creates a subsetted GSUB table with remapped glyph IDs.
+// subsetGSUB creates the subset GSUB table from the layout plan.
+// HarfBuzz equivalent: OT/Layout/GSUB/GSUB.hh:28-32 (GSUB::subset) and
+// hb-ot-layout-common.hh:1333-1377 (Lookup::subset): every planned lookup
+// is kept, even when no subtable is left.
 func (p *Plan) subsetGSUB() ([]byte, error) {
-	if p.gsub == nil {
+	if p.gsub == nil || p.gsubTable == nil || p.gsubPlan == nil {
 		return nil, nil
 	}
-
-	// Get the 'liga' feature's lookups
-	featList, err := p.gsub.ParseFeatureList()
-	if err != nil {
-		return nil, nil
-	}
-
-	ligaLookups := featList.FindFeature(ot.TagLiga)
-	if len(ligaLookups) == 0 {
-		return nil, nil
-	}
-
-	builder := newGSUBBuilder(p.glyphMap, p.glyphSet)
-
-	// Only process lookups referenced by 'liga' feature
-	for _, lookupIdx := range ligaLookups {
-		lookup := p.gsub.GetLookup(int(lookupIdx))
-		if lookup == nil {
-			continue
+	var lookups []layoutLookupOut
+	for _, old := range sortedLookupIndices(p.gsubPlan.lookups) {
+		out := p.newLayoutLookupOut(p.gsubTable, old)
+		if lookup := p.gsub.GetLookup(old); lookup != nil {
+			for _, st := range lookup.Subtables() {
+				if !gsubSubtableIntersects(st, p.glyphSetGSUB) {
+					continue
+				}
+				o := p.subsetGSUBSubtable(st)
+				if o == nil {
+					continue
+				}
+				data, ok := o.pack()
+				if !ok {
+					return nil, errLayoutOverflow
+				}
+				out.subtables = append(out.subtables, data)
+			}
 		}
-
-		subsetLookup := builder.subsetLookup(lookup)
-		if subsetLookup != nil {
-			builder.addLookup(subsetLookup)
-		}
+		lookups = append(lookups, out)
 	}
+	return p.serializeLayout(p.gsubTable, p.gsubPlan, lookups)
+}
 
-	// If no lookups remain, return nil (don't include empty GSUB)
-	if len(builder.lookups) == 0 {
-		return nil, nil
+// subsetGSUBSubtable subsets one subtable; nil means it is dropped.
+// HarfBuzz equivalent: OT/Layout/GSUB/SubstLookupSubTable.hh (dispatch to subset)
+func (p *Plan) subsetGSUBSubtable(subtable ot.GSUBSubtable) *otObj {
+	switch st := subtable.(type) {
+	case *ot.SingleSubst:
+		return p.subsetSingleSubst(st)
+	case *ot.MultipleSubst:
+		return p.subsetMultipleSubst(st)
+	case *ot.AlternateSubst:
+		return p.subsetAlternateSubst(st)
+	case *ot.LigatureSubst:
+		return p.subsetLigatureSubst(st)
+	case *ot.ReverseChainSingleSubst:
+		return p.subsetReverseChainSingleSubst(st)
+	case *ot.ContextSubst:
+		return p.subsetContextSubtable(st.ContextSubtable(), false, p.gsubPlan.lookups)
+	case *ot.ChainContextSubst:
+		return p.subsetContextSubtable(st.ContextSubtable(), true, p.gsubPlan.lookups)
 	}
-
-	return builder.build()
+	return nil
 }
 
-// gsubBuilder builds a subsetted GSUB table.
-type gsubBuilder struct {
-	glyphMap map[ot.GlyphID]ot.GlyphID
-	glyphSet map[ot.GlyphID]bool
-	lookups  []*lookupBuilder
-	features []featureRecord
-	scripts  []scriptRecord
+// glyphPair is a (new input glyph, new output glyph) pair.
+type glyphPair struct {
+	in, out ot.GlyphID
 }
 
-type lookupBuilder struct {
-	subtables  [][]byte
-	lookupType uint16
-	flag       uint16
-}
-
-type featureRecord struct {
-	lookups []uint16
-	tag     ot.Tag
-}
-
-type scriptRecord struct {
-	dfltLang *langSysRecord
-	langSys  []langSysRecord
-	tag      ot.Tag
-}
-
-type langSysRecord struct {
-	features []uint16
-	tag      ot.Tag
-	reqFeat  uint16
-}
-
-func newGSUBBuilder(glyphMap map[ot.GlyphID]ot.GlyphID, glyphSet map[ot.GlyphID]bool) *gsubBuilder {
-	return &gsubBuilder{
-		glyphMap: glyphMap,
-		glyphSet: glyphSet,
-	}
-}
-
-func (b *gsubBuilder) addLookup(lookup *lookupBuilder) {
-	b.lookups = append(b.lookups, lookup)
-}
-
-// subsetLookup subsets a single lookup, returning nil if empty.
-func (b *gsubBuilder) subsetLookup(lookup *ot.GSUBLookup) *lookupBuilder {
-	lb := &lookupBuilder{
-		lookupType: lookup.Type,
-		flag:       lookup.Flag,
-	}
-
-	for _, subtable := range lookup.Subtables() {
-		var data []byte
-
-		switch st := subtable.(type) {
-		case *ot.SingleSubst:
-			data = b.subsetSingleSubst(st)
-		case *ot.MultipleSubst:
-			data = b.subsetMultipleSubst(st)
-		case *ot.AlternateSubst:
-			data = b.subsetAlternateSubst(st)
-		case *ot.LigatureSubst:
-			data = b.subsetLigatureSubst(st)
-			// TODO: Context, ChainContext, Extension
-		}
-
-		if data != nil && len(data) > 0 {
-			lb.subtables = append(lb.subtables, data)
+// subsetSingleSubst subsets a SingleSubst subtable of either format.
+// HarfBuzz equivalent: OT/Layout/GSUB/SingleSubstFormat1.hh:201-226 and
+// SingleSubstFormat2.hh:173-190 (subset)
+func (p *Plan) subsetSingleSubst(st *ot.SingleSubst) *otObj {
+	var it []glyphPair
+	for in, out := range st.Mapping() {
+		if p.glyphSetGSUB[in] && p.glyphSetGSUB[out] {
+			it = append(it, glyphPair{in: p.glyphMap[in], out: p.glyphMap[out]})
 		}
 	}
-
-	if len(lb.subtables) == 0 {
+	if len(it) == 0 {
 		return nil
 	}
-	return lb
+	sort.Slice(it, func(i, j int) bool { return it[i].in < it[j].in })
+	return serializeSingleSubst(it)
 }
 
-// subsetSingleSubst subsets a SingleSubst subtable.
-func (b *gsubBuilder) subsetSingleSubst(st *ot.SingleSubst) []byte {
-	mapping := st.Mapping()
-	if len(mapping) == 0 {
-		return nil
-	}
-
-	// Filter and remap
-	var entries []struct {
-		in, out ot.GlyphID
-	}
-
-	for inGlyph, outGlyph := range mapping {
-		newIn, okIn := b.glyphMap[inGlyph]
-		newOut, okOut := b.glyphMap[outGlyph]
-		if okIn && okOut {
-			entries = append(entries, struct{ in, out ot.GlyphID }{newIn, newOut})
+// serializeSingleSubst writes format 1 when all pairs share one delta,
+// else format 2.
+// HarfBuzz equivalent: OT/Layout/GSUB/SingleSubst.hh:51-96 (SingleSubst::serialize),
+// SingleSubstFormat1.hh and SingleSubstFormat2.hh (serialize)
+func serializeSingleSubst(it []glyphPair) *otObj {
+	delta := func(e glyphPair) uint16 { return uint16(e.out) - uint16(e.in) }
+	format := uint16(1)
+	d := delta(it[0])
+	for _, e := range it[1:] {
+		if delta(e) != d {
+			format = 2
+			break
 		}
 	}
-
-	if len(entries) == 0 {
-		return nil
+	glyphs := make([]ot.GlyphID, len(it))
+	for i, e := range it {
+		glyphs[i] = e.in
 	}
+	o := &otObj{}
+	o.u16(format)
+	o.offset(serializeCoverage(glyphs))
+	if format == 1 {
+		o.u16(d)
+		return o
+	}
+	o.u16(uint16(len(it)))
+	for _, e := range it {
+		o.u16(uint16(e.out))
+	}
+	return o
+}
 
-	// Sort by input glyph
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].in < entries[j].in
-	})
+// glyphArray writes a uint16 count followed by the glyphs.
+func glyphArray(glyphs []ot.GlyphID) *otObj {
+	o := &otObj{}
+	o.u16(uint16(len(glyphs)))
+	for _, g := range glyphs {
+		o.u16(uint16(g))
+	}
+	return o
+}
 
-	// Check if we can use format 1 (constant delta)
-	canUseFormat1 := true
-	delta := int(entries[0].out) - int(entries[0].in)
+// glyphTable is a (new glyph, child table) pair of a subtable with one
+// child per covered glyph.
+type glyphTable struct {
+	glyph ot.GlyphID
+	table *otObj
+}
+
+// serializeCoverageAndOffsets writes format 1, the coverage of the entries
+// and the offsets to their tables.
+func serializeCoverageAndOffsets(entries []glyphTable) *otObj {
+	sort.Slice(entries, func(i, j int) bool { return entries[i].glyph < entries[j].glyph })
+	glyphs := make([]ot.GlyphID, len(entries))
+	for i, e := range entries {
+		glyphs[i] = e.glyph
+	}
+	o := &otObj{}
+	o.u16(1)
+	o.offset(serializeCoverage(glyphs))
+	o.u16(uint16(len(entries)))
 	for _, e := range entries {
-		if int(e.out)-int(e.in) != delta {
-			canUseFormat1 = false
+		o.offset(e.table)
+	}
+	return o
+}
+
+// subsetMultipleSubst subsets a MultipleSubst subtable. A sequence is
+// kept only when all its glyphs are retained.
+// HarfBuzz equivalent: OT/Layout/GSUB/MultipleSubstFormat1.hh:118-137 (subset),
+// Sequence.hh:25-26 (intersects), :145-160 (Sequence::subset)
+func (p *Plan) subsetMultipleSubst(st *ot.MultipleSubst) *otObj {
+	seqs := st.Sequences()
+	var entries []glyphTable
+	for i, g := range coverageGlyphs(st.Coverage()) {
+		if i >= len(seqs) {
 			break
 		}
-	}
-
-	// Also check if coverage is consecutive (for format 1)
-	if canUseFormat1 {
-		for i := 1; i < len(entries); i++ {
-			if entries[i].in != entries[i-1].in+1 {
-				canUseFormat1 = false
-				break
-			}
-		}
-	}
-
-	if canUseFormat1 && len(entries) > 1 {
-		return b.buildSingleSubstFormat1(entries, int16(delta))
-	}
-	return b.buildSingleSubstFormat2(entries)
-}
-
-func (b *gsubBuilder) buildSingleSubstFormat1(entries []struct{ in, out ot.GlyphID }, delta int16) []byte {
-	// Build coverage
-	glyphs := make([]ot.GlyphID, len(entries))
-	for i, e := range entries {
-		glyphs[i] = e.in
-	}
-	coverage := buildCoverageFormat1(glyphs)
-
-	// Format 1: format(2) + coverageOffset(2) + deltaGlyphID(2)
-	data := make([]byte, 6+len(coverage))
-	binary.BigEndian.PutUint16(data[0:], 1)             // format
-	binary.BigEndian.PutUint16(data[2:], 6)             // coverage offset
-	binary.BigEndian.PutUint16(data[4:], uint16(delta)) // delta
-	copy(data[6:], coverage)
-
-	return data
-}
-
-func (b *gsubBuilder) buildSingleSubstFormat2(entries []struct{ in, out ot.GlyphID }) []byte {
-	// Build coverage
-	glyphs := make([]ot.GlyphID, len(entries))
-	for i, e := range entries {
-		glyphs[i] = e.in
-	}
-	coverage := buildCoverageFormat1(glyphs)
-
-	// Format 2: format(2) + coverageOffset(2) + glyphCount(2) + substitutes[](2*n)
-	headerSize := 6 + len(entries)*2
-	data := make([]byte, headerSize+len(coverage))
-
-	binary.BigEndian.PutUint16(data[0:], 2)                    // format
-	binary.BigEndian.PutUint16(data[2:], uint16(headerSize))   // coverage offset
-	binary.BigEndian.PutUint16(data[4:], uint16(len(entries))) // glyph count
-
-	for i, e := range entries {
-		binary.BigEndian.PutUint16(data[6+i*2:], uint16(e.out))
-	}
-	copy(data[headerSize:], coverage)
-
-	return data
-}
-
-// multipleSubstEntry holds a remapped multiple substitution entry.
-type multipleSubstEntry struct {
-	out []ot.GlyphID
-	in  ot.GlyphID
-}
-
-// subsetMultipleSubst subsets a MultipleSubst subtable.
-func (b *gsubBuilder) subsetMultipleSubst(st *ot.MultipleSubst) []byte {
-	mapping := st.Mapping()
-	if len(mapping) == 0 {
-		return nil
-	}
-
-	// Filter and remap
-	var entries []multipleSubstEntry
-
-	for inGlyph, outGlyphs := range mapping {
-		newIn, okIn := b.glyphMap[inGlyph]
-		if !okIn {
+		if !p.glyphSetGSUB[g] || !allGlyphsIn(seqs[i], p.glyphSetGSUB) {
 			continue
 		}
-
-		newOut := make([]ot.GlyphID, 0, len(outGlyphs))
-		allOk := true
-		for _, g := range outGlyphs {
-			if newG, ok := b.glyphMap[g]; ok {
-				newOut = append(newOut, newG)
-			} else {
-				allOk = false
-				break
-			}
+		mapped := make([]ot.GlyphID, len(seqs[i]))
+		for j, s := range seqs[i] {
+			mapped[j] = p.glyphMap[s]
 		}
-		if allOk {
-			entries = append(entries, multipleSubstEntry{in: newIn, out: newOut})
-		}
+		entries = append(entries, glyphTable{glyph: p.glyphMap[g], table: glyphArray(mapped)})
 	}
-
 	if len(entries) == 0 {
 		return nil
 	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].in < entries[j].in
-	})
-
-	return b.buildMultipleSubst(entries)
+	return serializeCoverageAndOffsets(entries)
 }
 
-func (b *gsubBuilder) buildMultipleSubst(entries []multipleSubstEntry) []byte {
-	// Build coverage
-	glyphs := make([]ot.GlyphID, len(entries))
-	for i, e := range entries {
-		glyphs[i] = e.in
-	}
-	coverage := buildCoverageFormat1(glyphs)
-
-	// Calculate sequence table sizes
-	seqOffsets := make([]uint16, len(entries))
-	headerSize := 6 + len(entries)*2 // format + coverageOff + seqCount + seqOffsets[]
-
-	seqDataStart := headerSize
-	seqData := make([]byte, 0)
-
-	for i, e := range entries {
-		seqOffsets[i] = uint16(seqDataStart + len(seqData))
-		// Sequence: glyphCount(2) + glyphs[](2*n)
-		seqLen := 2 + len(e.out)*2
-		seq := make([]byte, seqLen)
-		binary.BigEndian.PutUint16(seq[0:], uint16(len(e.out)))
-		for j, g := range e.out {
-			binary.BigEndian.PutUint16(seq[2+j*2:], uint16(g))
+// subsetAlternateSubst subsets an AlternateSubst subtable. Alternates
+// that are not retained are removed; an empty set is dropped.
+// HarfBuzz equivalent: OT/Layout/GSUB/AlternateSubstFormat1.hh:129-148 (subset),
+// AlternateSet.hh:125-139 (AlternateSet::subset)
+func (p *Plan) subsetAlternateSubst(st *ot.AlternateSubst) *otObj {
+	sets := st.AlternateSets()
+	var entries []glyphTable
+	for i, g := range coverageGlyphs(st.Coverage()) {
+		if i >= len(sets) {
+			break
 		}
-		seqData = append(seqData, seq...)
-	}
-
-	totalSize := headerSize + len(seqData) + len(coverage)
-	data := make([]byte, totalSize)
-
-	binary.BigEndian.PutUint16(data[0:], 1)                               // format
-	binary.BigEndian.PutUint16(data[2:], uint16(headerSize+len(seqData))) // coverage offset
-	binary.BigEndian.PutUint16(data[4:], uint16(len(entries)))            // sequence count
-
-	for i, off := range seqOffsets {
-		binary.BigEndian.PutUint16(data[6+i*2:], off)
-	}
-
-	copy(data[headerSize:], seqData)
-	copy(data[headerSize+len(seqData):], coverage)
-
-	return data
-}
-
-// alternateSubstEntry holds a remapped alternate substitution entry.
-type alternateSubstEntry struct {
-	alts []ot.GlyphID
-	in   ot.GlyphID
-}
-
-// subsetAlternateSubst subsets an AlternateSubst subtable.
-func (b *gsubBuilder) subsetAlternateSubst(st *ot.AlternateSubst) []byte {
-	mapping := st.Mapping()
-	if len(mapping) == 0 {
-		return nil
-	}
-
-	var entries []alternateSubstEntry
-
-	for inGlyph, alternates := range mapping {
-		newIn, okIn := b.glyphMap[inGlyph]
-		if !okIn {
+		if !p.glyphSetGSUB[g] {
 			continue
 		}
-
-		newAlts := make([]ot.GlyphID, 0, len(alternates))
-		for _, g := range alternates {
-			if newG, ok := b.glyphMap[g]; ok {
-				newAlts = append(newAlts, newG)
+		var alts []ot.GlyphID
+		for _, a := range sets[i] {
+			if p.glyphSetGSUB[a] {
+				alts = append(alts, p.glyphMap[a])
 			}
 		}
-		if len(newAlts) > 0 {
-			entries = append(entries, alternateSubstEntry{in: newIn, alts: newAlts})
+		if len(alts) == 0 {
+			continue
 		}
+		entries = append(entries, glyphTable{glyph: p.glyphMap[g], table: glyphArray(alts)})
 	}
-
 	if len(entries) == 0 {
 		return nil
 	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].in < entries[j].in
-	})
-
-	return b.buildAlternateSubst(entries)
+	return serializeCoverageAndOffsets(entries)
 }
 
-func (b *gsubBuilder) buildAlternateSubst(entries []alternateSubstEntry) []byte {
-	glyphs := make([]ot.GlyphID, len(entries))
-	for i, e := range entries {
-		glyphs[i] = e.in
-	}
-	coverage := buildCoverageFormat1(glyphs)
-
-	// Calculate alternate set offsets
-	altSetOffsets := make([]uint16, len(entries))
-	headerSize := 6 + len(entries)*2
-
-	altData := make([]byte, 0)
-	for i, e := range entries {
-		altSetOffsets[i] = uint16(headerSize + len(altData))
-		// AlternateSet: glyphCount(2) + alternates[](2*n)
-		setLen := 2 + len(e.alts)*2
-		set := make([]byte, setLen)
-		binary.BigEndian.PutUint16(set[0:], uint16(len(e.alts)))
-		for j, g := range e.alts {
-			binary.BigEndian.PutUint16(set[2+j*2:], uint16(g))
-		}
-		altData = append(altData, set...)
-	}
-
-	totalSize := headerSize + len(altData) + len(coverage)
-	data := make([]byte, totalSize)
-
-	binary.BigEndian.PutUint16(data[0:], 1)
-	binary.BigEndian.PutUint16(data[2:], uint16(headerSize+len(altData)))
-	binary.BigEndian.PutUint16(data[4:], uint16(len(entries)))
-
-	for i, off := range altSetOffsets {
-		binary.BigEndian.PutUint16(data[6+i*2:], off)
-	}
-
-	copy(data[headerSize:], altData)
-	copy(data[headerSize+len(altData):], coverage)
-
-	return data
-}
-
-// ligatureEntry holds a remapped ligature.
-type ligatureEntry struct {
-	components []ot.GlyphID
-	ligGlyph   ot.GlyphID
-}
-
-// ligatureSetEntry holds a remapped ligature set.
-type ligatureSetEntry struct {
-	ligatures  []ligatureEntry
-	firstGlyph ot.GlyphID
-}
-
-// subsetLigatureSubst subsets a LigatureSubst subtable.
-func (b *gsubBuilder) subsetLigatureSubst(st *ot.LigatureSubst) []byte {
-	ligSets := st.LigatureSets()
-	covGlyphs := st.Coverage().Glyphs()
-
-	if len(ligSets) == 0 || len(covGlyphs) == 0 {
-		return nil
-	}
-
-	var sets []ligatureSetEntry
-
-	for i, ligSet := range ligSets {
-		if i >= len(covGlyphs) {
+// subsetLigatureSubst subsets a LigatureSubst subtable. A ligature is
+// kept when its glyph and all its components are retained; the ligatures
+// keep their order.
+// HarfBuzz equivalent: OT/Layout/GSUB/LigatureSubstFormat1.hh:160-201 (subset),
+// LigatureSet.hh:37-47 (intersects_lig_glyph), :160-176 (LigatureSet::subset),
+// Ligature.hh:29-33 (intersects), :208-226 (Ligature::subset)
+func (p *Plan) subsetLigatureSubst(st *ot.LigatureSubst) *otObj {
+	sets := st.LigatureSets()
+	var entries []glyphTable
+	for i, g := range coverageGlyphs(st.Coverage()) {
+		if i >= len(sets) {
 			break
 		}
-		firstGlyph := covGlyphs[i]
-
-		newFirst, okFirst := b.glyphMap[firstGlyph]
-		if !okFirst {
+		if !p.glyphSetGSUB[g] {
 			continue
 		}
-
-		var ligs []ligatureEntry
-		for _, lig := range ligSet {
-			newLigGlyph, okLig := b.glyphMap[lig.LigGlyph]
-			if !okLig {
+		set := &otObj{}
+		set.u16(0)
+		n := 0
+		for _, lig := range sets[i] {
+			if !p.glyphSetGSUB[lig.LigGlyph] || !allGlyphsIn(lig.Components, p.glyphSetGSUB) {
 				continue
 			}
-
-			// Remap components
-			newComps := make([]ot.GlyphID, 0, len(lig.Components))
-			allOk := true
-			for _, comp := range lig.Components {
-				if newComp, ok := b.glyphMap[comp]; ok {
-					newComps = append(newComps, newComp)
-				} else {
-					allOk = false
-					break
-				}
+			l := &otObj{}
+			l.u16(uint16(p.glyphMap[lig.LigGlyph]))
+			l.u16(uint16(len(lig.Components) + 1))
+			for _, c := range lig.Components {
+				l.u16(uint16(p.glyphMap[c]))
 			}
-
-			if allOk {
-				ligs = append(ligs, ligatureEntry{ligGlyph: newLigGlyph, components: newComps})
-			}
+			set.offset(l)
+			n++
 		}
-
-		if len(ligs) > 0 {
-			sets = append(sets, ligatureSetEntry{firstGlyph: newFirst, ligatures: ligs})
+		if n == 0 {
+			continue
 		}
+		set.setU16(0, uint16(n))
+		entries = append(entries, glyphTable{glyph: p.glyphMap[g], table: set})
 	}
-
-	if len(sets) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
-
-	// Sort by first glyph
-	sort.Slice(sets, func(i, j int) bool {
-		return sets[i].firstGlyph < sets[j].firstGlyph
-	})
-
-	return b.buildLigatureSubst(sets)
+	return serializeCoverageAndOffsets(entries)
 }
 
-func (b *gsubBuilder) buildLigatureSubst(sets []ligatureSetEntry) []byte {
-	// Build coverage from first glyphs
-	glyphs := make([]ot.GlyphID, len(sets))
-	for i, s := range sets {
-		glyphs[i] = s.firstGlyph
+// subsetReverseChainSingleSubst subsets a ReverseChainSingleSubst
+// subtable. The subtable is dropped when a backtrack or lookahead
+// coverage loses all its glyphs.
+// HarfBuzz equivalent: OT/Layout/GSUB/ReverseChainSingleSubstFormat1.hh:234-306
+// (serialize_coverage_offset_array, serialize, subset)
+func (p *Plan) subsetReverseChainSingleSubst(st *ot.ReverseChainSingleSubst) *otObj {
+	subst := st.Substitutes()
+	var it []glyphPair
+	for i, g := range coverageGlyphs(st.Coverage()) {
+		if i >= len(subst) {
+			break
+		}
+		if p.glyphSetGSUB[g] && p.glyphSetGSUB[subst[i]] {
+			it = append(it, glyphPair{in: p.glyphMap[g], out: p.glyphMap[subst[i]]})
+		}
 	}
-	coverage := buildCoverageFormat1(glyphs)
+	if len(it) == 0 {
+		return nil
+	}
+	sort.Slice(it, func(i, j int) bool { return it[i].in < it[j].in })
 
-	// Header: format(2) + coverageOffset(2) + ligSetCount(2) + ligSetOffsets[](2*n)
-	headerSize := 6 + len(sets)*2
-
-	// Build ligature set data
-	ligSetData := make([]byte, 0)
-	ligSetOffsets := make([]uint16, len(sets))
-
-	for i, set := range sets {
-		ligSetOffsets[i] = uint16(headerSize + len(ligSetData))
-
-		// LigatureSet: ligCount(2) + ligOffsets[](2*n) + Ligature tables
-		ligSetHeaderSize := 2 + len(set.ligatures)*2
-		ligTables := make([]byte, 0)
-		ligOffsets := make([]uint16, len(set.ligatures))
-
-		for j, lig := range set.ligatures {
-			ligOffsets[j] = uint16(ligSetHeaderSize + len(ligTables))
-			// Ligature: ligGlyph(2) + compCount(2) + components[](2*(n-1))
-			ligLen := 4 + len(lig.components)*2
-			ligTable := make([]byte, ligLen)
-			binary.BigEndian.PutUint16(ligTable[0:], uint16(lig.ligGlyph))
-			binary.BigEndian.PutUint16(ligTable[2:], uint16(len(lig.components)+1)) // +1 for first glyph
-			for k, comp := range lig.components {
-				binary.BigEndian.PutUint16(ligTable[4+k*2:], uint16(comp))
+	o := &otObj{}
+	o.u16(1)
+	covPos := len(o.data)
+	o.u16(0)
+	for _, covs := range [][]*ot.Coverage{st.BacktrackCoverages(), st.LookaheadCoverages()} {
+		o.u16(uint16(len(covs)))
+		for _, cov := range covs {
+			c, ok := p.subsetCoverage(cov)
+			if !ok {
+				return nil
 			}
-			ligTables = append(ligTables, ligTable...)
+			o.offset(c)
 		}
-
-		// Build ligature set
-		ligSetTable := make([]byte, ligSetHeaderSize+len(ligTables))
-		binary.BigEndian.PutUint16(ligSetTable[0:], uint16(len(set.ligatures)))
-		for j, off := range ligOffsets {
-			binary.BigEndian.PutUint16(ligSetTable[2+j*2:], off)
-		}
-		copy(ligSetTable[ligSetHeaderSize:], ligTables)
-
-		ligSetData = append(ligSetData, ligSetTable...)
 	}
-
-	totalSize := headerSize + len(ligSetData) + len(coverage)
-	data := make([]byte, totalSize)
-
-	binary.BigEndian.PutUint16(data[0:], 1)                                  // format
-	binary.BigEndian.PutUint16(data[2:], uint16(headerSize+len(ligSetData))) // coverage offset
-	binary.BigEndian.PutUint16(data[4:], uint16(len(sets)))                  // ligature set count
-
-	for i, off := range ligSetOffsets {
-		binary.BigEndian.PutUint16(data[6+i*2:], off)
+	glyphs := make([]ot.GlyphID, len(it))
+	o.u16(uint16(len(it)))
+	for i, e := range it {
+		glyphs[i] = e.in
+		o.u16(uint16(e.out))
 	}
-
-	copy(data[headerSize:], ligSetData)
-	copy(data[headerSize+len(ligSetData):], coverage)
-
-	return data
-}
-
-// build serializes the GSUB table.
-func (b *gsubBuilder) build() ([]byte, error) {
-	if len(b.lookups) == 0 {
-		return nil, nil
-	}
-
-	// Build lookup list
-	lookupList := b.buildLookupList()
-
-	// Build minimal script list (DFLT/dflt)
-	scriptList := b.buildScriptList(len(b.lookups))
-
-	// Build feature list (all lookups under 'liga' and 'kern' features)
-	featureList := b.buildFeatureList(len(b.lookups))
-
-	// GSUB header: version(4) + scriptListOff(2) + featureListOff(2) + lookupListOff(2)
-	headerSize := 10
-
-	scriptListOff := headerSize
-	featureListOff := scriptListOff + len(scriptList)
-	lookupListOff := featureListOff + len(featureList)
-
-	totalSize := lookupListOff + len(lookupList)
-	data := make([]byte, totalSize)
-
-	// Version 1.0
-	binary.BigEndian.PutUint16(data[0:], 1)
-	binary.BigEndian.PutUint16(data[2:], 0)
-	binary.BigEndian.PutUint16(data[4:], uint16(scriptListOff))
-	binary.BigEndian.PutUint16(data[6:], uint16(featureListOff))
-	binary.BigEndian.PutUint16(data[8:], uint16(lookupListOff))
-
-	copy(data[scriptListOff:], scriptList)
-	copy(data[featureListOff:], featureList)
-	copy(data[lookupListOff:], lookupList)
-
-	return data, nil
-}
-
-func (b *gsubBuilder) buildLookupList() []byte {
-	// LookupList: lookupCount(2) + lookupOffsets[](2*n) + Lookup tables
-	headerSize := 2 + len(b.lookups)*2
-
-	lookupData := make([]byte, 0)
-	lookupOffsets := make([]uint16, len(b.lookups))
-
-	for i, lookup := range b.lookups {
-		lookupOffsets[i] = uint16(headerSize + len(lookupData))
-
-		// Lookup: lookupType(2) + lookupFlag(2) + subTableCount(2) + subTableOffsets[](2*n)
-		lookupHeaderSize := 6 + len(lookup.subtables)*2
-
-		subtableData := make([]byte, 0)
-		subtableOffsets := make([]uint16, len(lookup.subtables))
-
-		for j, st := range lookup.subtables {
-			subtableOffsets[j] = uint16(lookupHeaderSize + len(subtableData))
-			subtableData = append(subtableData, st...)
-		}
-
-		lookupTable := make([]byte, lookupHeaderSize+len(subtableData))
-		binary.BigEndian.PutUint16(lookupTable[0:], lookup.lookupType)
-		binary.BigEndian.PutUint16(lookupTable[2:], lookup.flag)
-		binary.BigEndian.PutUint16(lookupTable[4:], uint16(len(lookup.subtables)))
-		for j, off := range subtableOffsets {
-			binary.BigEndian.PutUint16(lookupTable[6+j*2:], off)
-		}
-		copy(lookupTable[lookupHeaderSize:], subtableData)
-
-		lookupData = append(lookupData, lookupTable...)
-	}
-
-	data := make([]byte, headerSize+len(lookupData))
-	binary.BigEndian.PutUint16(data[0:], uint16(len(b.lookups)))
-	for i, off := range lookupOffsets {
-		binary.BigEndian.PutUint16(data[2+i*2:], off)
-	}
-	copy(data[headerSize:], lookupData)
-
-	return data
-}
-
-func (b *gsubBuilder) buildScriptList(numLookups int) []byte {
-	// Minimal script list: DFLT script with dflt language system
-	// ScriptList: scriptCount(2) + scriptRecords[](6*n) + Script tables
-
-	// ScriptRecord: scriptTag(4) + scriptOffset(2)
-	scriptCount := 1
-	headerSize := 2 + scriptCount*6
-
-	// Script table: defaultLangSys(2) + langSysCount(2)
-	// DefaultLangSys: lookupOrder(2) + reqFeatureIndex(2) + featureIndexCount(2) + featureIndices[](2*n)
-	langSysSize := 6 + 2 // One feature index
-	scriptSize := 4 + langSysSize
-
-	totalSize := headerSize + scriptSize
-	data := make([]byte, totalSize)
-
-	// Header
-	binary.BigEndian.PutUint16(data[0:], uint16(scriptCount))
-	// DFLT script tag
-	copy(data[2:], []byte("DFLT"))
-	binary.BigEndian.PutUint16(data[6:], uint16(headerSize))
-
-	// Script table
-	scriptOff := headerSize
-	binary.BigEndian.PutUint16(data[scriptOff:], 4)   // offset to default LangSys (relative to script)
-	binary.BigEndian.PutUint16(data[scriptOff+2:], 0) // no other language systems
-
-	// DefaultLangSys
-	langSysOff := scriptOff + 4
-	binary.BigEndian.PutUint16(data[langSysOff:], 0)        // lookupOrder (reserved)
-	binary.BigEndian.PutUint16(data[langSysOff+2:], 0xFFFF) // no required feature
-	binary.BigEndian.PutUint16(data[langSysOff+4:], 1)      // 1 feature
-	binary.BigEndian.PutUint16(data[langSysOff+6:], 0)      // feature index 0
-
-	return data
-}
-
-func (b *gsubBuilder) buildFeatureList(numLookups int) []byte {
-	// Single 'liga' feature that includes all lookups
-	// FeatureList: featureCount(2) + featureRecords[](6*n) + Feature tables
-
-	featureCount := 1
-	headerSize := 2 + featureCount*6
-
-	// Feature table: featureParams(2) + lookupIndexCount(2) + lookupListIndices[](2*n)
-	featureSize := 4 + numLookups*2
-
-	totalSize := headerSize + featureSize
-	data := make([]byte, totalSize)
-
-	// Header
-	binary.BigEndian.PutUint16(data[0:], uint16(featureCount))
-	// 'liga' feature tag
-	copy(data[2:], []byte("liga"))
-	binary.BigEndian.PutUint16(data[6:], uint16(headerSize))
-
-	// Feature table
-	featureOff := headerSize
-	binary.BigEndian.PutUint16(data[featureOff:], 0) // no feature params
-	binary.BigEndian.PutUint16(data[featureOff+2:], uint16(numLookups))
-	for i := 0; i < numLookups; i++ {
-		binary.BigEndian.PutUint16(data[featureOff+4+i*2:], uint16(i))
-	}
-
-	return data
-}
-
-// buildCoverageFormat1 builds a format 1 coverage table from sorted glyphs.
-func buildCoverageFormat1(glyphs []ot.GlyphID) []byte {
-	// Ensure sorted
-	sort.Slice(glyphs, func(i, j int) bool { return glyphs[i] < glyphs[j] })
-
-	// Format 1: format(2) + glyphCount(2) + glyphArray[](2*n)
-	data := make([]byte, 4+len(glyphs)*2)
-	binary.BigEndian.PutUint16(data[0:], 1)
-	binary.BigEndian.PutUint16(data[2:], uint16(len(glyphs)))
-	for i, g := range glyphs {
-		binary.BigEndian.PutUint16(data[4+i*2:], uint16(g))
-	}
-	return data
+	o.links = append(o.links, otLink{pos: covPos, child: serializeCoverage(glyphs)})
+	return o
 }

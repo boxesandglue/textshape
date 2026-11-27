@@ -60,17 +60,18 @@ func (p *Plan) Execute() ([]byte, error) {
 			}
 		}
 
+		// Subset GDEF before GPOS: the GPOS value records depend on
+		// whether GDEF keeps its variation store.
+		if p.gdef != nil {
+			if gdefData, err := p.subsetGDEF(); err == nil && gdefData != nil {
+				builder.AddTable(ot.TagGDEF, gdefData)
+			}
+		}
+
 		// Subset GPOS (with glyph ID remapping)
 		if p.gpos != nil {
 			if gposData, err := p.subsetGPOS(); err == nil && gposData != nil {
 				builder.AddTable(ot.TagGPOS, gposData)
-			}
-		}
-
-		// Subset GDEF (with glyph ID remapping)
-		if p.gdef != nil {
-			if gdefData, err := p.subsetGDEF(); err == nil && gdefData != nil {
-				builder.AddTable(ot.TagGDEF, gdefData)
 			}
 		}
 	}
@@ -476,20 +477,16 @@ func (p *Plan) handleOptionalTables(builder *FontBuilder) {
 	// Hinting tables - required by PDF spec for TrueType fonts.
 	// Copy by default unless FlagNoHinting is set.
 	if p.input.Flags&FlagNoHinting == 0 {
+		// HarfBuzz equivalent: hb-subset.cc:204-209 (_should_drop_table,
+		// hint tables). hdmx is not ported (HarfBuzz subsets it).
 		hintingTables := []ot.Tag{
 			ot.TagCvt,
 			ot.TagFpgm,
 			ot.TagPrep,
+			tagVDMX,
 		}
 		for _, tag := range hintingTables {
-			if p.input.ShouldDropTable(tag) {
-				continue
-			}
-			if p.source.HasTable(tag) {
-				if data, err := p.source.TableData(tag); err == nil {
-					builder.AddTable(tag, data)
-				}
-			}
+			p.copyTable(builder, tag)
 		}
 	}
 
@@ -528,24 +525,42 @@ func (p *Plan) handleOptionalTables(builder *FontBuilder) {
 	}
 	// When instanced, variation tables are dropped (not copied)
 
-	// Optional tables - only copy if explicitly requested or FlagPassUnrecognized is set
-	optionalTables := []ot.Tag{
-		ot.TagName,
-		ot.TagPost,
-		ot.TagGasp,
-	}
-	for _, tag := range optionalTables {
-		if p.input.ShouldDropTable(tag) {
+	// gasp is copied unchanged, also without hinting; name and post are
+	// subset. PassThroughTable copies any of them unchanged.
+	// HarfBuzz equivalent: hb-subset-input.cc:68-73 (default_no_subset_tables),
+	// hb-subset.cc:265-269 (_subset_table) and hb-subset-table-other.cc:19,28
+	p.copyTable(builder, ot.TagGasp)
+	for _, t := range []struct {
+		tag    ot.Tag
+		subset func() []byte
+	}{{ot.TagName, p.subsetName}, {ot.TagPost, p.subsetPost}} {
+		if p.input.ShouldDropTable(t.tag) || !p.source.HasTable(t.tag) {
 			continue
 		}
-		if p.input.ShouldPassThrough(tag) || p.input.Flags&FlagPassUnrecognized != 0 {
-			if data, err := p.source.TableData(tag); err == nil {
-				builder.AddTable(tag, data)
-			}
+		if p.input.ShouldPassThrough(t.tag) {
+			p.copyTable(builder, t.tag)
+			continue
+		}
+		if data := t.subset(); data != nil {
+			builder.AddTable(t.tag, data)
 		}
 	}
 
 	// GPOS and GDEF are now subsetted with glyph remapping in Execute()
+}
+
+// tagVDMX is the tag of the vertical device metrics table.
+var tagVDMX = ot.MakeTag('V', 'D', 'M', 'X')
+
+// copyTable copies a table unchanged unless it is dropped or absent
+// (_hb_subset_table_passthrough).
+func (p *Plan) copyTable(builder *FontBuilder, tag ot.Tag) {
+	if p.input.ShouldDropTable(tag) || !p.source.HasTable(tag) {
+		return
+	}
+	if data, err := p.source.TableData(tag); err == nil {
+		builder.AddTable(tag, data)
+	}
 }
 
 // Subset is a convenience function that subsets a font for given codepoints.

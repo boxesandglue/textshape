@@ -182,6 +182,12 @@ func (f *Fvar) NamedInstances() []NamedInstance {
 	return instances
 }
 
+// HasPostScriptNameIDs reports whether the instance records carry a
+// postScriptNameID field (instanceSize >= axisCount*4 + 6).
+func (f *Fvar) HasPostScriptNameIDs() bool {
+	return f != nil && f.instanceSize >= f.axisCount*4+6
+}
+
 // NamedInstanceAt returns the named instance at the given index.
 func (f *Fvar) NamedInstanceAt(index int) (NamedInstance, bool) {
 	if f == nil || index < 0 || index >= f.instanceCount {

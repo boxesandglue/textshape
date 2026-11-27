@@ -65,6 +65,87 @@ type ValueRecord struct {
 	YPlacement int16 // Vertical adjustment for placement
 	XAdvance   int16 // Horizontal adjustment for advance
 	YAdvance   int16 // Vertical adjustment for advance
+	// Devices holds the Device tables; nil when the value format has no
+	// device flags. The shaper does not apply them yet.
+	Devices *ValueDevices
+}
+
+// ValueDevices holds the Device tables of a ValueRecord. A nil entry is a
+// null offset.
+type ValueDevices struct {
+	XPlacement, YPlacement, XAdvance, YAdvance *Device
+}
+
+// Device is a Device table (hinting, DeltaFormat 1-3) or a VariationIndex
+// table (DeltaFormat 0x8000).
+// HarfBuzz equivalent: hb-ot-layout-common.hh:4887-5170 (HintingDevice,
+// VariationDevice, Device)
+type Device struct {
+	raw    []byte // the table as stored (HintingDevice::get_size bytes, 6 for VariationIndex)
+	VarIdx uint32 // VariationIndex: outer<<16 | inner
+	Format uint16 // DeltaFormat
+}
+
+// Device formats.
+const (
+	DeviceFormatVariationIndex = 0x8000
+)
+
+// Raw returns the table bytes as stored in the font.
+func (d *Device) Raw() []byte { return d.raw }
+
+// IsVariationDevice reports whether d is a VariationIndex table.
+// HarfBuzz equivalent: hb-ot-layout-common.hh (Device::is_variation_device)
+func (d *Device) IsVariationDevice() bool { return d.Format == DeviceFormatVariationIndex }
+
+// deviceCache returns the same *Device for the same offset, so that equal
+// offsets compare equal.
+type deviceCache map[int]*Device
+
+// newDeviceCache returns a cache for value records of the given format,
+// nil when the format has no device flags.
+func newDeviceCache(format uint16) deviceCache {
+	if format&valueFormatDevices == 0 {
+		return nil
+	}
+	return make(deviceCache)
+}
+
+// parseDevice parses the Device table at offset. It returns nil for a
+// table that does not sanitize (HarfBuzz neuters the offset).
+// HarfBuzz equivalent: hb-ot-layout-common.hh:4901-4912 (HintingDevice::get_size,
+// sanitize), :5083-5101 (Device::sanitize)
+func parseDevice(data []byte, offset int, dc deviceCache) *Device {
+	if d, ok := dc[offset]; ok {
+		return d
+	}
+	if offset+6 > len(data) {
+		return nil
+	}
+	startSize := binary.BigEndian.Uint16(data[offset:])
+	endSize := binary.BigEndian.Uint16(data[offset+2:])
+	format := binary.BigEndian.Uint16(data[offset+4:])
+	d := &Device{Format: format}
+	switch format {
+	case 1, 2, 3:
+		size := 6
+		if startSize <= endSize {
+			size = 2 * (4 + int((endSize-startSize)>>(4-format)))
+		}
+		if offset+size > len(data) {
+			return nil
+		}
+		d.raw = data[offset : offset+size]
+	case DeviceFormatVariationIndex:
+		d.raw = data[offset : offset+6]
+		d.VarIdx = uint32(startSize)<<16 | uint32(endSize)
+	default:
+		d.raw = data[offset : offset+6]
+	}
+	if dc != nil {
+		dc[offset] = d
+	}
+	return d
 }
 
 // valueFormatLen returns the number of int16 values in a ValueRecord with the given format.
@@ -83,8 +164,9 @@ func valueFormatSize(format uint16) int {
 	return valueFormatLen(format) * 2
 }
 
-// parseValueRecord parses a ValueRecord from data.
-func parseValueRecord(data []byte, offset int, format uint16) (ValueRecord, int) {
+// parseValueRecord parses a ValueRecord from data. Device offsets are
+// relative to base; dc may be nil.
+func parseValueRecord(data []byte, offset int, format uint16, base int, dc deviceCache) (ValueRecord, int) {
 	var vr ValueRecord
 	off := offset
 
@@ -104,22 +186,33 @@ func parseValueRecord(data []byte, offset int, format uint16) (ValueRecord, int)
 		vr.YAdvance = int16(binary.BigEndian.Uint16(data[off:]))
 		off += 2
 	}
-	// Skip device tables (we don't support variable fonts yet)
-	if format&ValueFormatXPlaDevice != 0 {
-		off += 2
+	if format&valueFormatDevices == 0 {
+		return vr, off - offset
 	}
-	if format&ValueFormatYPlaDevice != 0 {
-		off += 2
-	}
-	if format&ValueFormatXAdvDevice != 0 {
-		off += 2
-	}
-	if format&ValueFormatYAdvDevice != 0 {
+	vr.Devices = &ValueDevices{}
+	for _, f := range []struct {
+		flag uint16
+		dev  **Device
+	}{
+		{ValueFormatXPlaDevice, &vr.Devices.XPlacement},
+		{ValueFormatYPlaDevice, &vr.Devices.YPlacement},
+		{ValueFormatXAdvDevice, &vr.Devices.XAdvance},
+		{ValueFormatYAdvDevice, &vr.Devices.YAdvance},
+	} {
+		if format&f.flag == 0 {
+			continue
+		}
+		if o := int(binary.BigEndian.Uint16(data[off:])); o != 0 {
+			*f.dev = parseDevice(data, base+o, dc)
+		}
 		off += 2
 	}
 
 	return vr, off - offset
 }
+
+// valueFormatDevices is the mask of the device flags.
+const valueFormatDevices = 0x00F0
 
 // IsZero returns true if all values are zero.
 func (vr *ValueRecord) IsZero() bool {
@@ -385,7 +478,7 @@ func parseSinglePos(data []byte, offset int) (*SinglePos, error) {
 	switch format {
 	case 1:
 		// Single ValueRecord for all glyphs
-		vr, _ := parseValueRecord(data, offset+6, valueFormat)
+		vr, _ := parseValueRecord(data, offset+6, valueFormat, offset, nil)
 		sp.valueRecord = vr
 		return sp, nil
 
@@ -399,8 +492,9 @@ func parseSinglePos(data []byte, offset int) (*SinglePos, error) {
 
 		sp.valueRecords = make([]ValueRecord, valueCount)
 		off := offset + 8
+		dc := newDeviceCache(valueFormat)
 		for i := 0; i < valueCount; i++ {
-			vr, size := parseValueRecord(data, off, valueFormat)
+			vr, size := parseValueRecord(data, off, valueFormat, offset, dc)
 			sp.valueRecords[i] = vr
 			off += size
 		}
@@ -540,6 +634,7 @@ func parsePairPosFormat1(data []byte, offset int, pp *PairPos) (*PairPos, error)
 	}
 
 	pp.pairSets = make([][]PairValueRecord, pairSetCount)
+	dc := newDeviceCache(pp.valueFormat1 | pp.valueFormat2)
 	recordSize := 2 + valueFormatSize(pp.valueFormat1) + valueFormatSize(pp.valueFormat2)
 
 	for i := 0; i < pairSetCount; i++ {
@@ -559,9 +654,9 @@ func parsePairPosFormat1(data []byte, offset int, pp *PairPos) (*PairPos, error)
 		for j := 0; j < pairCount; j++ {
 			records[j].SecondGlyph = GlyphID(binary.BigEndian.Uint16(data[off:]))
 			off += 2
-			records[j].Value1, _ = parseValueRecord(data, off, pp.valueFormat1)
+			records[j].Value1, _ = parseValueRecord(data, off, pp.valueFormat1, absOff, dc)
 			off += valueFormatSize(pp.valueFormat1)
-			records[j].Value2, _ = parseValueRecord(data, off, pp.valueFormat2)
+			records[j].Value2, _ = parseValueRecord(data, off, pp.valueFormat2, absOff, dc)
 			off += valueFormatSize(pp.valueFormat2)
 		}
 		pp.pairSets[i] = records
@@ -604,12 +699,13 @@ func parsePairPosFormat2(data []byte, offset int, pp *PairPos) (*PairPos, error)
 
 	pp.classMatrix = make([][]PairClassRecord, class1Count)
 	off := offset + 16
+	dc := newDeviceCache(pp.valueFormat1 | pp.valueFormat2)
 	for c1 := 0; c1 < int(class1Count); c1++ {
 		pp.classMatrix[c1] = make([]PairClassRecord, class2Count)
 		for c2 := 0; c2 < int(class2Count); c2++ {
-			pp.classMatrix[c1][c2].Value1, _ = parseValueRecord(data, off, pp.valueFormat1)
+			pp.classMatrix[c1][c2].Value1, _ = parseValueRecord(data, off, pp.valueFormat1, offset, dc)
 			off += valueFormatSize(pp.valueFormat1)
-			pp.classMatrix[c1][c2].Value2, _ = parseValueRecord(data, off, pp.valueFormat2)
+			pp.classMatrix[c1][c2].Value2, _ = parseValueRecord(data, off, pp.valueFormat2, offset, dc)
 			off += valueFormatSize(pp.valueFormat2)
 		}
 	}
@@ -1445,10 +1541,24 @@ type Anchor struct {
 	Y      int16 // Y coordinate in design units
 	// Format 2 adds: anchorPoint (contour point index)
 	AnchorPoint uint16
-	// Format 3 adds: device table offsets (not yet implemented)
+	// Format 3 adds Device tables (nil for a null offset); the shaper does
+	// not apply them yet.
+	XDevice, YDevice *Device
+}
+
+// nullAnchor is Null(Anchor): a null anchor offset positions at (0,0).
+var nullAnchor = Anchor{Format: 1}
+
+// anchorOrNull returns a, or the null anchor when a is nil.
+func anchorOrNull(a *Anchor) *Anchor {
+	if a == nil {
+		return &nullAnchor
+	}
+	return a
 }
 
 // parseAnchor parses an Anchor table from data at the given offset.
+// HarfBuzz equivalent: OT/Layout/GPOS/Anchor.hh, AnchorFormat1-3.hh
 func parseAnchor(data []byte, offset int) (*Anchor, error) {
 	if offset+6 > len(data) {
 		return nil, ErrInvalidOffset
@@ -1464,13 +1574,23 @@ func parseAnchor(data []byte, offset int) (*Anchor, error) {
 		Y:      y,
 	}
 
-	if format == 2 {
+	switch format {
+	case 2:
 		if offset+8 > len(data) {
 			return nil, ErrInvalidOffset
 		}
 		anchor.AnchorPoint = binary.BigEndian.Uint16(data[offset+6:])
+	case 3:
+		if offset+10 > len(data) {
+			return nil, ErrInvalidOffset
+		}
+		if o := int(binary.BigEndian.Uint16(data[offset+6:])); o != 0 {
+			anchor.XDevice = parseDevice(data, offset+o, nil)
+		}
+		if o := int(binary.BigEndian.Uint16(data[offset+8:])); o != 0 {
+			anchor.YDevice = parseDevice(data, offset+o, nil)
+		}
 	}
-	// Format 3 with device tables could be added here
 
 	return anchor, nil
 }
@@ -1479,7 +1599,7 @@ func parseAnchor(data []byte, offset int) (*Anchor, error) {
 
 // MarkRecord associates a mark glyph with a class and anchor.
 type MarkRecord struct {
-	Anchor *Anchor // Anchor for this mark
+	Anchor *Anchor // Anchor for this mark, nil for a null offset
 	Class  uint16  // Mark class
 }
 
@@ -1510,9 +1630,13 @@ func parseMarkArray(data []byte, offset int) (*MarkArray, error) {
 		class := binary.BigEndian.Uint16(data[recOff:])
 		anchorOff := int(binary.BigEndian.Uint16(data[recOff+2:]))
 
-		anchor, err := parseAnchor(data, offset+anchorOff)
-		if err != nil {
-			return nil, err
+		var anchor *Anchor
+		if anchorOff != 0 {
+			var err error
+			anchor, err = parseAnchor(data, offset+anchorOff)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		ma.Records[i] = MarkRecord{
@@ -1796,7 +1920,7 @@ func (m *MarkBasePos) Apply(ctx *OTApplyContext) bool {
 
 	// Get the mark record
 	markRecord := m.markArray.Records[markIndex]
-	markAnchor := markRecord.Anchor
+	markAnchor := anchorOrNull(markRecord.Anchor)
 	markClass := int(markRecord.Class)
 
 	// Get the base anchor for this mark class
@@ -2219,7 +2343,7 @@ func (m *MarkLigPos) Apply(ctx *OTApplyContext) bool {
 
 	// Get the mark record
 	markRecord := m.markArray.Records[markIndex]
-	markAnchor := markRecord.Anchor
+	markAnchor := anchorOrNull(markRecord.Anchor)
 	markClass := int(markRecord.Class)
 
 	// Get the ligature anchor for this component and mark class
@@ -2418,7 +2542,7 @@ func (m *MarkMarkPos) Apply(ctx *OTApplyContext) bool {
 
 	// Get the mark1 record
 	mark1Record := m.mark1Array.Records[mark1Index]
-	mark1Anchor := mark1Record.Anchor
+	mark1Anchor := anchorOrNull(mark1Record.Anchor)
 	mark1Class := int(mark1Record.Class)
 
 	// Get the mark2 anchor for this mark1 class
@@ -2626,9 +2750,15 @@ func parseContextPosFormat2(data []byte, offset int) (*ContextPos, error) {
 		return nil, err
 	}
 
-	classDef, err := ParseClassDef(data, offset+classDefOff)
-	if err != nil {
-		return nil, err
+	// A null ClassDef offset means all glyphs are class 0, like for
+	// ChainContext format 2 (HarfBuzz: Null (ClassDef)).
+	classDef := &ClassDef{}
+	if classDefOff != 0 {
+		var err error
+		classDef, err = ParseClassDef(data, offset+classDefOff)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	cp := &ContextPos{
