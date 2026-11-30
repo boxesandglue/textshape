@@ -103,9 +103,16 @@ func TestCFF2SubsetAgainstHBSubset(t *testing.T) {
 	t.Logf("%d CFF2 subsets compared", cases)
 }
 
+// hbSubsetMinVersion is the oldest hb-subset the comparisons accept:
+// textshape follows HarfBuzz main from 2026-11-28 on (.notdef outline
+// dropped for CFF and CFF2 since 15.2.0).
+var hbSubsetMinVersion = [3]int{15, 2, 0}
+
 // hbSubsetBinary returns the hb-subset to compare with: HB_SUBSET_BIN or
-// the one in PATH. The HarfBuzz tests expect the version of the checkout
-// in HB_SUBSET_DATA; an installed release can round differently.
+// the one in PATH. It skips the test when the binary is older than
+// hbSubsetMinVersion. The HarfBuzz tests expect the version of the
+// checkout in HB_SUBSET_DATA; an installed release can round
+// differently.
 func hbSubsetBinary(t *testing.T) string {
 	bin := os.Getenv("HB_SUBSET_BIN")
 	if bin == "" {
@@ -114,6 +121,28 @@ func hbSubsetBinary(t *testing.T) string {
 	path, err := exec.LookPath(bin)
 	if err != nil {
 		t.Skip("hb-subset not available")
+	}
+	out, err := exec.Command(path, "--version").Output()
+	if err != nil {
+		t.Skipf("%s --version: %v", path, err)
+	}
+	// "hb-subset (HarfBuzz) 15.2.0"
+	var v [3]int
+	fields := strings.Fields(strings.SplitN(string(out), "\n", 2)[0])
+	if len(fields) == 0 {
+		t.Skipf("%s: no version", path)
+	}
+	if _, err := fmt.Sscanf(fields[len(fields)-1], "%d.%d.%d", &v[0], &v[1], &v[2]); err != nil {
+		t.Skipf("%s: version %q: %v", path, fields[len(fields)-1], err)
+	}
+	for i := range v {
+		if v[i] != hbSubsetMinVersion[i] {
+			if v[i] < hbSubsetMinVersion[i] {
+				t.Skipf("%s is version %d.%d.%d, the comparison needs %d.%d.%d or later (set HB_SUBSET_BIN)",
+					path, v[0], v[1], v[2], hbSubsetMinVersion[0], hbSubsetMinVersion[1], hbSubsetMinVersion[2])
+			}
+			break
+		}
 	}
 	return path
 }

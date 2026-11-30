@@ -161,6 +161,13 @@ func (p *Plan) subsetCFF2() ([]byte, error) {
 		hc := computeTotalHintCount(charStrings[i], c.GlobalSubrs, subrs, globalBias, localBias, newVars(fd))
 		charStrings[i] = remapCharStringSubrs(charStrings[i], globalRemap, localRemaps[fd], globalBias, localBias, hc)
 	}
+	// Without FlagNotdefOutline the .notdef CharString is empty (CFF2
+	// has no width and no endchar); its subroutines stay in the closure.
+	// HarfBuzz equivalent: subr_subsetter_t::encode_charstrings in
+	// hb-subset-cff-common.hh:1057-1073 (HarfBuzz 8f643f1bd)
+	if p.input.Flags&FlagNotdefOutline == 0 && len(glyphFD) > 0 && glyphFD[0] >= 0 {
+		charStrings[0] = []byte{}
+	}
 
 	// 4. The retained subroutines. A local call inside a global subr is
 	// remapped with the local subrs of Font DICT 0.

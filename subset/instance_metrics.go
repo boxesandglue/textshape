@@ -57,7 +57,7 @@ func saturateSub(a, b int) int {
 // bearing from the extents and the top side bearing from the vertical
 // origin.
 // HarfBuzz equivalent: update_instance_metrics_map_from_cff2 in
-// hb-subset-plan-var.cc:673-762
+// hb-subset-plan-var.cc:740-846 (HarfBuzz main: be6b6ab2b, cb56bae96)
 func (p *Plan) updateInstanceMetricsFromCFF2() {
 	if p.normalizedCoords == nil || p.cff2 == nil {
 		return
@@ -80,7 +80,7 @@ func (p *Plan) updateInstanceMetricsFromCFF2() {
 	vo := p.newVOrigin(coords)
 
 	for oldGID, newGID := range p.glyphMap {
-		e, ok := p.cff2.GlyphExtentsAt(oldGID, coords)
+		e, ok := p.cff2.GlyphExtentsAt(oldGID, coords, false)
 		if !ok {
 			continue
 		}
@@ -103,7 +103,9 @@ func (p *Plan) updateInstanceMetricsFromCFF2() {
 				lsb = int(p.hmtx.GetLsb(oldGID))
 			}
 			m.hmtxMap[newGID] = mtxEntry{advance: uint(horiAW), sb: lsb}
-			m.boundsWidth[newGID] = uint32(e.Width)
+			if hasBounds {
+				m.boundsWidth[newGID] = uint32(e.Width)
+			}
 		}
 
 		if vmtx != nil {
@@ -119,8 +121,16 @@ func (p *Plan) updateInstanceMetricsFromCFF2() {
 				tsb = int(vmtx.GetTsb(oldGID))
 			}
 			m.vmtxMap[newGID] = mtxEntry{advance: uint(vertAW), sb: tsb}
-			m.boundsHeight[newGID] = uint32(e.Height)
+			if hasBounds {
+				// HarfBuzz: hb_saturate_neg (extents.height)
+				m.boundsHeight[newGID] = uint32(saturateSub(0, e.Height))
+			}
 		}
+	}
+	// No glyph contributed bounds: the inverted sentinels are not
+	// written to head (or the FontBBox of a downgraded CFF).
+	if m.head.xMin > m.head.xMax {
+		m.head = headMaxpInfo{}
 	}
 	p.instMetrics = m
 }
@@ -189,8 +199,8 @@ func (vo *vOrigin) y(gid ot.GlyphID) (int, bool) {
 		}
 		return int(roundf32(v)), true
 	}
-	if e, ok := vo.p.cff2.GlyphExtentsAt(gid, vo.coords); ok {
-		return e.YBearing + ((vo.fontAdvance - -e.Height) >> 1), true
+	if e, ok := vo.p.cff2.GlyphExtentsAt(gid, vo.coords, true); ok {
+		return max(math.MinInt32, min(math.MaxInt32, e.YBearing+((vo.fontAdvance+e.Height)>>1))), true
 	}
 	return vo.ascender, true
 }

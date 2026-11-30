@@ -688,6 +688,17 @@ func (p *Plan) subsetCFF() ([]byte, error) {
 		hc := computeTotalHintCount(usedCharStrings[i], cff.GlobalSubrs, subrs, globalBias, localBias, nil)
 		usedCharStrings[i] = remapCharStringSubrs(usedCharStrings[i], globalRemap, localRemaps[fd], globalBias, localBias, hc)
 	}
+	// Without FlagNotdefOutline the .notdef CharString keeps only its
+	// width. Its subroutines stay in the closure above, as in HarfBuzz.
+	// HarfBuzz equivalent: subr_subsetter_t::encode_charstrings in
+	// hb-subset-cff-common.hh:1057-1073 (HarfBuzz 8f643f1bd)
+	if p.input.Flags&FlagNotdefOutline == 0 && len(glyphFD) > 0 && glyphFD[0] >= 0 {
+		var b []byte
+		if w, ok := cff.CharStringWidth(oldGID(0)); ok {
+			b = appendCSNumber(b, w)
+		}
+		usedCharStrings[0] = append(b, 14) // endchar
+	}
 	pl.charStrings = usedCharStrings
 
 	// 7. Build new subroutine arrays (only used ones, in order). Like

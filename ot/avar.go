@@ -262,3 +262,23 @@ func (a *Avar) MapCoords16_16(coords []int) {
 func roundf32(v float32) float32 {
 	return float32(math.Floor(float64(v + .5)))
 }
+
+// NormalizeCoords returns the normalized coordinates in 2.14 of the
+// design coordinates, one per fvar axis: normalized in 16.16, mapped
+// through avar (version 1) and rounded to 2.14. This is how HarfBuzz
+// sets the coordinates of a font, which its shaping and metrics use.
+// avar may be nil.
+// HarfBuzz equivalent: hb_ot_var_normalize_coords in hb-ot-var.cc:323-337
+func NormalizeCoords(fvar *Fvar, avar *Avar, design []float32) []int {
+	coords := make([]int, len(design))
+	for i, v := range design {
+		coords[i] = int(roundf32(fvar.NormalizeAxisValue(i, v) * 65536))
+	}
+	if avar.HasData() {
+		avar.MapCoords16_16(coords)
+	}
+	for i := range coords {
+		coords[i] = (coords[i] + 2) >> 2
+	}
+	return coords
+}

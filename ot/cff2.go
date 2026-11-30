@@ -371,16 +371,20 @@ type CFF2Extents struct {
 
 // GlyphExtentsAt returns the extents of glyph gid at the normalized
 // variation coordinates coords (F2DOT14, after avar): the bounds of the
-// on-curve and the control points of the drawn segments, rounded towards
-// +infinity at .5 like HarfBuzz' roundf. A lone moveto does not count.
-// False when the glyph does not exist or its CharString is invalid; a
-// glyph without outline has zero extents.
+// on-curve and the control points of the drawn segments, as float32. A
+// lone moveto does not count, an axis without extent collapses to the
+// origin. Unscaled, the bounds are rounded to nearest (C round, half away
+// from zero); scaled (at a scale of upem), outwards with floorf and
+// ceilf as hb_font_get_glyph_extents does. False when the glyph does not
+// exist or its CharString is invalid; a glyph without outline has zero
+// extents.
 // HarfBuzz equivalent: OT::cff2::accelerator_t::get_extents_at in
-// hb-ot-cff2-table.cc:113-159 with cff2_extents_param_t and
-// cff2_path_procs_extents_t at :40-102, _hb_roundf (double) in
-// hb-algs.hh:343-350. font->scale_glyph_extents is the identity at a
-// scale of upem.
-func (c *CFF2) GlyphExtentsAt(gid GlyphID, coords []int) (CFF2Extents, bool) {
+// hb-ot-cff2-table.cc:113-150 with cff2_extents_param_t and
+// cff2_path_procs_extents_t, hb_extents_t::to_glyph_extents in
+// hb-geometry.hh:100-122 (scaled false), hb_font_t::scale_glyph_extents
+// and round_glyph_extents in hb-font.hh:214-234 (scaled true,
+// em_fscalef the identity at a scale of upem)
+func (c *CFF2) GlyphExtentsAt(gid GlyphID, coords []int, scaled bool) (CFF2Extents, bool) {
 	interp, ok := c.drawCharString(gid, coords, true)
 	if !ok {
 		return CFF2Extents{}, false
@@ -419,15 +423,32 @@ func (c *CFF2) GlyphExtentsAt(gid GlyphID, coords []int) (CFF2Extents, bool) {
 			curX, curY = pts[2*pi-2], pts[2*pi-1]
 		}
 	}
-	var e CFF2Extents
+	// HarfBuzz: hb_extents_t<float> bounds
+	var xmin, ymin, xmax, ymax float32
 	if minX < maxX {
-		e.XBearing = int(math.Floor(minX + .5))
-		e.Width = int(math.Floor(maxX+.5)) - e.XBearing
+		xmin, xmax = float32(minX), float32(maxX)
 	}
 	if minY < maxY {
-		e.YBearing = int(math.Floor(maxY + .5))
-		e.Height = int(math.Floor(minY+.5)) - e.YBearing
+		ymin, ymax = float32(minY), float32(maxY)
 	}
+	clamp := func(v float64) int {
+		return int(max(math.MinInt32, min(math.MaxInt32, v)))
+	}
+	var e CFF2Extents
+	if scaled {
+		// round_glyph_extents: both axes run forward at a positive scale
+		e.XBearing = clamp(math.Floor(float64(xmin)))
+		e.YBearing = clamp(math.Ceil(float64(ymax)))
+		e.Width = clamp(math.Ceil(float64(xmax)) - float64(e.XBearing))
+		e.Height = clamp(math.Floor(float64(ymin)) - float64(e.YBearing))
+		return e, true
+	}
+	x0, y0 := math.Round(float64(xmin)), math.Round(float64(ymin))
+	x1, y1 := math.Round(float64(xmax)), math.Round(float64(ymax))
+	e.XBearing = clamp(x0)
+	e.YBearing = clamp(y1)
+	e.Width = clamp(x1 - x0)
+	e.Height = clamp(y0 - y1)
 	return e, true
 }
 

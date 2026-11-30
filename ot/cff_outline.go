@@ -46,8 +46,10 @@ type cffDrawInterpreter struct {
 	opsCount int
 
 	// Width handling.
-	// HarfBuzz equivalent: processed_width, has_width in hb-cff1-interp-cs.hh:73-74
+	// HarfBuzz equivalent: processed_width, has_width, width in hb-cff1-interp-cs.hh:72-74
 	processedWidth bool
+	hasWidth       bool
+	width          float64
 
 	// cff2 holds the blend state of a CFF2 CharString, nil for CFF.
 	// HarfBuzz equivalent: cff2_cs_interp_env_t in hb-cff2-interp-cs.hh
@@ -137,10 +139,34 @@ func (di *cffDrawInterpreter) checkWidth(op int) {
 	default:
 		return
 	}
+	// HarfBuzz equivalent: cff1_cs_interp_env_t::set_width in hb-cff1-interp-cs.hh:51-63
 	if hasWidth && len(di.stack) > 0 {
 		di.argStart = 1
+		di.hasWidth = true
+		di.width = di.stack[0]
 	}
 	di.processedWidth = true
+}
+
+// CharStringWidth returns the width operand of the CharString of glyph
+// gid, false when it has none (the glyph has defaultWidthX).
+// HarfBuzz equivalent: env.width and env.has_width after interpreting the
+// CharString, as cff1_subr_subsetter_t::complete_parsed_str records them
+// in hb-subset-cff1.cc:410-414
+func (cff *CFF) CharStringWidth(gid GlyphID) (float64, bool) {
+	if int(gid) >= len(cff.CharStrings) {
+		return 0, false
+	}
+	localSubrs := cff.LocalSubrsFor(gid)
+	interp := cffDrawInterpreter{
+		stack:       make([]float64, 0, 48),
+		globalSubrs: cff.GlobalSubrs,
+		localSubrs:  localSubrs,
+		globalBias:  calcSubrBias(len(cff.GlobalSubrs)),
+		localBias:   calcSubrBias(len(localSubrs)),
+	}
+	interp.execute(cff.CharStrings[gid])
+	return interp.width, interp.hasWidth
 }
 
 // execute interprets a CharString byte stream.

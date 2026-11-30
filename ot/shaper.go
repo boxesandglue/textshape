@@ -1429,8 +1429,6 @@ func (s *Shaper) SetVariations(variations []Variation) {
 	// Reset to defaults
 	for i := 0; i < axisCount; i++ {
 		s.designCoords[i] = axes[i].DefaultValue
-		s.normalizedCoords[i] = 0
-		s.normalizedCoordsI[i] = 0
 	}
 
 	// Apply specified variations
@@ -1440,18 +1438,33 @@ func (s *Shaper) SetVariations(variations []Variation) {
 		for i := 0; i < axisCount; i++ {
 			if axes[i].Tag == v.Tag {
 				s.designCoords[i] = clampFloat32(v.Value, axes[i].MinValue, axes[i].MaxValue)
-				s.normalizedCoords[i] = s.fvar.NormalizeAxisValue(i, v.Value)
-				s.normalizedCoordsI[i] = floatToF2DOT14(s.normalizedCoords[i])
 			}
 		}
 	}
 
-	// Apply avar mapping
-	s.applyAvarMapping()
+	s.normalizeDesignCoords()
 }
 
-// SetVariation sets a single variation axis value.
+// normalizeDesignCoords computes the normalized coordinates of all axes
+// from the design coordinates: normalizedCoords before avar, and
+// normalizedCoordsI after avar, normalized in 16.16 and rounded to 2.14
+// like HarfBuzz. Every setter starts from the design coordinates: avar
+// must see each axis exactly once, so the normalized coordinates of a
+// previous call are never fed into it again.
+// HarfBuzz equivalent: hb_ot_var_normalize_coords in hb-ot-var.cc:323-337,
+// which hb_font_set_variations, hb_font_set_variation and
+// hb_font_set_var_named_instance call (hb-font.cc)
+func (s *Shaper) normalizeDesignCoords() {
+	for i := range s.designCoords {
+		s.normalizedCoords[i] = s.fvar.NormalizeAxisValue(i, s.designCoords[i])
+	}
+	copy(s.normalizedCoordsI, NormalizeCoords(s.fvar, s.avar, s.designCoords))
+}
+
+// SetVariation sets a single variation axis value and keeps the other
+// axes. Like SetVariations, it sets every axis with the tag.
 // Note: This is less efficient than SetVariations for setting multiple axes.
+// HarfBuzz equivalent: hb_font_set_variation in hb-font.cc:3094-3145
 func (s *Shaper) SetVariation(tag Tag, value float32) {
 	if s.fvar == nil || s.fvar.AxisCount() == 0 {
 		return
@@ -1461,13 +1474,9 @@ func (s *Shaper) SetVariation(tag Tag, value float32) {
 	for i, axis := range axes {
 		if axis.Tag == tag {
 			s.designCoords[i] = clampFloat32(value, axis.MinValue, axis.MaxValue)
-			s.normalizedCoords[i] = s.fvar.NormalizeAxisValue(i, value)
-			s.normalizedCoordsI[i] = floatToF2DOT14(s.normalizedCoords[i])
-			// Apply avar mapping
-			s.applyAvarMapping()
-			return
 		}
 	}
+	s.normalizeDesignCoords()
 }
 
 // SetNamedInstance sets the variation to a named instance (e.g., "Bold", "Light").
@@ -1485,12 +1494,8 @@ func (s *Shaper) SetNamedInstance(index int) {
 	axisCount := s.fvar.AxisCount()
 	for i := 0; i < axisCount && i < len(instance.Coords); i++ {
 		s.designCoords[i] = instance.Coords[i]
-		s.normalizedCoords[i] = s.fvar.NormalizeAxisValue(i, instance.Coords[i])
-		s.normalizedCoordsI[i] = floatToF2DOT14(s.normalizedCoords[i])
 	}
-
-	// Apply avar mapping
-	s.applyAvarMapping()
+	s.normalizeDesignCoords()
 }
 
 // DesignCoords returns the current design-space coordinates.
@@ -1539,14 +1544,6 @@ func (s *Shaper) Face() *Face {
 // Math returns the parsed MATH table, or nil if the font has no MATH support.
 func (s *Shaper) Math() *Math {
 	return s.math
-}
-
-// applyAvarMapping applies avar non-linear mapping to normalizedCoordsI.
-func (s *Shaper) applyAvarMapping() {
-	if s.avar == nil || !s.avar.HasData() {
-		return
-	}
-	s.normalizedCoordsI = s.avar.MapCoords(s.normalizedCoordsI)
 }
 
 // Shape shapes the text in the buffer using the specified features.

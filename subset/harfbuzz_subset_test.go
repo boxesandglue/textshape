@@ -196,16 +196,15 @@ var hbSubsetPlanKnownFailures = map[string]int{
 // variation selector glyphs (see hbSubsetPlanKnownFailures), which
 // renumbers the subrs, with and without retain-gids.
 //
-// downgrade_cff2 (2026-11-28): the expected CFF has two CharStrings in
-// which HarfBuzz b45e6c7 merged a vertical line into a vlineto as a
-// horizontal one ("-293 -2 vlineto"). textshape follows the corrected
-// specializer of HarfBuzz main, whose regenerated expected file has
-// "-293 vlineto -2 vlineto" like textshape.
+// Since 2026-11-28 the expected files are those of HarfBuzz main
+// (d7964c5c1): the .notdef CharString keeps only its width without
+// FlagNotdefOutline, full CFF2 instances round absolute coordinates,
+// the charset takes the smallest format; downgrade_cff2 matches with
+// the corrected specializer of main.
 var hbSubsetCFFKnownFailures = map[string]int{
-	"cff-full-font":  6,
-	"cff-japanese":   4,
-	"downgrade_cff2": 1,
-	"layout.gsub3":   2,
+	"cff-full-font": 6,
+	"cff-japanese":  4,
+	"layout.gsub3":  2,
 }
 
 // hbSubsetLayoutTables are the tables compared in the layout check.
@@ -225,15 +224,17 @@ var hbSubsetFontTables = []string{
 // tables check fails. It is checked like hbSubsetCFFKnownFailures and
 // does not count as a failed case either.
 //
-// Baseline 2026-11-28 (HarfBuzz b45e6c7): glyf, loca, head, maxp,
+// Baseline 2026-11-28 (HarfBuzz b45e6c7, from the same day on main
+// d7964c5c1 with unchanged counts): glyf, loca, head, maxp,
 // hmtx/hhea, vmtx/vhea and OS/2 follow hb-subset for fonts that are not
 // instanced, fvar, avar, STAT, MVAR and cvar are copied like hb-subset
 // does without instancing, gvar, HVAR and VVAR are subset, and so is
 // CFF2 (2026-11-28, all CFF2 tables byte-identical). Full instances of
 // CFF2 fonts (2026-11-28): CFF2 flattened, hmtx/vmtx/hhea/vhea/head/OS/2
 // from the instanced glyphs, MVAR deltas in OS/2, hhea, vhea and post;
-// the instantiate_cff2* suites fail only on STAT, and so does
-// downgrade_cff2 (2026-11-28, its CFF see hbSubsetCFFKnownFailures).
+// the instantiate_cff2* suites fail only on STAT, and so do the two
+// cases of downgrade_cff2 (2026-11-28, HarfBuzz main d7964c5c1: hhea and
+// vhea from the outline bounds of the instance).
 // Remaining: CFF2 of
 // partial instances, the instancing branches of fvar/avar/STAT (partial
 // instances, STAT of full instances) and of glyf (bounding boxes, side
@@ -250,7 +251,7 @@ var hbSubsetTablesKnownFailures = map[string]int{
 	"instance_comp_glyph_empty_child":            1,
 	"instance_feature_variations":                2,
 	"instance_no_double_free":                    2,
-	"downgrade_cff2":                             1,
+	"downgrade_cff2":                             2,
 	"instantiate_base":                           1,
 	"instantiate_cff2":                           1,
 	"instantiate_cff2_partial":                   4,

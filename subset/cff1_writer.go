@@ -127,11 +127,13 @@ func (pl *cff1Plan) collectSIDs(top *ot.TopDict) {
 }
 
 // buildCFF1Charset builds a charset from the SIDs (or CIDs) of glyphs 1
-// to numGlyphs-1 and chooses the format like HarfBuzz: format 0 only
-// when it is smaller than the ranges, format 2 when a range needs a
-// 2-byte count.
+// to numGlyphs-1 and chooses the smallest format like HarfBuzz: format 0
+// only when it is smaller than both range formats, format 1 (with runs
+// longer than 256 glyphs split into chunks) when it is not larger than
+// format 2.
 // HarfBuzz equivalent: cff1_subset_plan::plan_subset_charset in
-// hb-subset-cff1.cc and Charset::serialize in hb-ot-cff1-table.hh
+// hb-subset-cff1.cc:594-606, Charset::get_size_for_format1 and
+// Charset::serialize in hb-ot-cff1-table.hh:498-566 (HarfBuzz d58303f50)
 func buildCFF1Charset(sids []int) []byte {
 	var ranges []charsetRange
 	for i, sid := range sids {
@@ -141,22 +143,33 @@ func buildCFF1Charset(sids []int) []byte {
 			ranges[len(ranges)-1].nLeft++
 		}
 	}
-	twoByte := false
+	// Charset::get_format1_range_count
+	format1Count := 0
 	for _, r := range ranges {
-		if r.nLeft >= 0x100 {
-			twoByte = true
-		}
+		format1Count += r.nLeft/0x100 + 1
 	}
 	size0 := 1 + 2*len(sids)
-	sizeRanges := 1 + 3*len(ranges)
-	if twoByte {
-		sizeRanges = 1 + 4*len(ranges)
-	}
+	size1 := 1 + 3*format1Count
+	size2 := 1 + 4*len(ranges)
 	switch {
-	case size0 < sizeRanges:
+	case size0 < min(size1, size2):
 		return buildCharsetFormat0(sids)
-	case !twoByte:
-		return buildCharsetFormat1(ranges)
+	case size1 <= size2:
+		// Charset::serialize, case 1: split runs into chunks of at
+		// most 256 glyphs
+		chunks := make([]charsetRange, 0, format1Count)
+		for _, r := range ranges {
+			sid, left := r.first, r.nLeft
+			for {
+				chunks = append(chunks, charsetRange{first: sid, nLeft: min(left, 0xFF)})
+				if left <= 0xFF {
+					break
+				}
+				sid += 0x100
+				left -= 0x100
+			}
+		}
+		return buildCharsetFormat1(chunks)
 	default:
 		return buildCharsetFormat2(ranges)
 	}

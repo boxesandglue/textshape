@@ -95,6 +95,15 @@ type Plan struct {
 
 // CreatePlan creates a subset plan from a font and input configuration.
 func CreatePlan(font *ot.Font, input *Input) (*Plan, error) {
+	// A font that needs its hinting keeps it: the plan works on a copy of
+	// the input without FlagNoHinting, the caller's input is unchanged.
+	// HarfBuzz equivalent: hb_subset_plan_t::hb_subset_plan_t in
+	// hb-subset-plan.cc:765-770 (plan->flags, HarfBuzz e4802120b)
+	if input.Flags&FlagNoHinting != 0 && faceRequiresHinting(font) {
+		in := *input
+		in.Flags &^= FlagNoHinting
+		input = &in
+	}
 	p := &Plan{
 		source:     font,
 		input:      input,
@@ -496,19 +505,15 @@ func (p *Plan) computeInstancedAdvances() {
 	// normalized in 16.16 and can differ from the plan's by one unit.
 	// HarfBuzz equivalent: _get_hb_font_with_variations in
 	// hb-subset-plan-var.cc:344-376, hb_ot_var_normalize_variations in
-	// hb-ot-var.cc:273-297
-	p.fontCoords = make([]int, axisCount)
+	// hb-ot-var.cc:273-297 (via hb_ot_var_normalize_coords)
+	design := make([]float32, axisCount)
 	for i, axis := range axes {
+		design[i] = axis.DefaultValue
 		if value, pinned := p.input.pinnedAxes[axis.Tag]; pinned {
-			p.fontCoords[i] = int(roundf32(p.fvar.NormalizeAxisValue(i, value) * 65536))
+			design[i] = value
 		}
 	}
-	if hasAvar {
-		p.avar.MapCoords16_16(p.fontCoords)
-	}
-	for i := range p.fontCoords {
-		p.fontCoords[i] = (p.fontCoords[i] + 2) >> 2
-	}
+	p.fontCoords = ot.NormalizeCoords(p.fvar, p.avar, design)
 
 	// Save normalized coordinates for gvar instancing
 	p.normalizedCoords = normalizedCoordsI
