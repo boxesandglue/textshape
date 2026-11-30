@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,6 +51,7 @@ type TestOptions struct {
 	NED                bool     // --ned: No Extra Data (no clusters, no advances; positions are cumulative)
 	FontBold           float64  // --font-bold=V: synthetic bold (embolden_in_place=false)
 	FontSlant          float64  // --font-slant=V: synthetic slant (no effect on positions)
+	ShowFlags          bool     // --show-flags: expected output carries the glyph flags
 }
 
 // ExpectedGlyph represents expected output for one glyph
@@ -60,8 +62,9 @@ type ExpectedGlyph struct {
 	YOffset      int16
 	XAdvance     int16
 	YAdvance     int16
-	HasPositions bool // true if positions were explicitly specified in test file
-	HasOffsets   bool // true if offsets (@x,y) were explicitly specified
+	HasPositions bool          // true if positions were explicitly specified in test file
+	HasOffsets   bool          // true if offsets (@x,y) were explicitly specified
+	Flags        ot.GlyphFlags // glyph flags (#N, printed by --show-flags when non-zero)
 }
 
 // fontCache caches loaded fonts
@@ -197,7 +200,7 @@ func parseUnicodesOption(s string) []rune {
 //   - Name=cluster@xoff,yoff+xadvance
 //   - Name=cluster@xoff,yoff+xadvance,yadvance
 //   - Name=cluster+xadvance<l,t,w,h>    (extents, ignored)
-//   - Name=cluster+xadvance#flags       (flags, ignored)
+//   - Name=cluster+xadvance#flags       (flags, compared with --show-flags)
 func parseExpectedOutput(s string) ([]ExpectedGlyph, error) {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
@@ -214,14 +217,27 @@ func parseExpectedOutput(s string) ([]ExpectedGlyph, error) {
 
 	// Patterns for different output formats:
 	// Full: Name=cluster[@xoff,yoff]+xadvance[,yadvance][<extents>][#flags]
-	reFull := regexp.MustCompile(`^([^=]+)=(\d+)(?:@(-?\d+),(-?\d+))?\+(-?\d+)(?:,(-?\d+))?(?:<[^>]+>)?(?:#\d+)?$`)
+	reFull := regexp.MustCompile(`^([^=]+)=(\d+)(?:@(-?\d+),(-?\d+))?\+(-?\d+)(?:,(-?\d+))?(?:<[^>]+>)?$`)
 	// No positions: Name=cluster
 	reNoPos := regexp.MustCompile(`^([^=]+)=(\d+)$`)
 	// NED format (--ned): Name[@cumX,cumY] — also covers name-only format (Name without @)
-	reNED := regexp.MustCompile(`^([^=@|]+)(?:@(-?\d+),(-?\d+))?$`)
+	reNED := regexp.MustCompile(`^([^=@|#]+)(?:@(-?\d+),(-?\d+))?$`)
+	// Glyph flags come last in every format: ...#N
+	// HarfBuzz equivalent: hb-buffer-serialize.cc (_hb_buffer_serialize_glyphs_text)
+	reFlags := regexp.MustCompile(`#([0-9A-Fa-f]+)$`)
 
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
+		var flags ot.GlyphFlags
+		if m := reFlags.FindStringSubmatchIndex(p); m != nil {
+			// HarfBuzz prints the flags with "#%X".
+			v, err := strconv.ParseUint(p[m[2]:m[3]], 16, 32)
+			if err != nil {
+				return nil, fmt.Errorf("invalid glyph flags: %s", p)
+			}
+			flags = ot.GlyphFlags(v)
+			p = p[:m[0]]
+		}
 
 		// Try full format first
 		if matches := reFull.FindStringSubmatch(p); matches != nil {
@@ -248,6 +264,7 @@ func parseExpectedOutput(s string) ([]ExpectedGlyph, error) {
 				g.YAdvance = int16(yadvance)
 			}
 
+			g.Flags = flags
 			glyphs = append(glyphs, g)
 			continue
 		}
@@ -259,6 +276,7 @@ func parseExpectedOutput(s string) ([]ExpectedGlyph, error) {
 				Name:    matches[1],
 				Cluster: cluster,
 			}
+			g.Flags = flags
 			glyphs = append(glyphs, g)
 			continue
 		}
@@ -279,6 +297,7 @@ func parseExpectedOutput(s string) ([]ExpectedGlyph, error) {
 				g.YOffset = int16(cumY)
 				g.HasOffsets = true // signals cumulative position data in NED mode
 			}
+			g.Flags = flags
 			glyphs = append(glyphs, g)
 			continue
 		}
@@ -421,6 +440,8 @@ func parseOptions(s string) (TestOptions, error) {
 			}
 			opts.FontSize = size
 			i = next - 1
+		} else if p == "--show-flags" {
+			opts.ShowFlags = true
 		} else if p == "--ned" || p == "-v" {
 			opts.NED = true
 			opts.NoClusters = true
@@ -456,7 +477,9 @@ func parseOptions(s string) (TestOptions, error) {
 }
 
 // parseTestLine parses a single test line
-func parseTestLine(line string, testDir string) (*TestCase, error) {
+// fileDir is the directory of the .tests file, relative font paths are
+// relative to it (run-tests.py:219-221).
+func parseTestLine(line string, fileDir string) (*TestCase, error) {
 	// Skip comments and empty lines
 	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "@") {
@@ -493,10 +516,8 @@ func parseTestLine(line string, testDir string) (*TestCase, error) {
 		// Absolute path (e.g. /System/Library/Fonts/...) — use as-is.
 		// Try font path fallbacks for macOS version differences.
 		fontPath = resolveSystemFontPath(fontPath)
-	} else if strings.HasPrefix(fontPath, "../fonts/") {
-		fontPath = filepath.Join(testDir, "fonts", fontPath[9:])
 	} else {
-		fontPath = filepath.Join(testDir, fontPath)
+		fontPath = filepath.Join(fileDir, fontPath)
 	}
 
 	options, err := parseOptions(parts[1])
@@ -532,7 +553,7 @@ func loadTestFile(path string) ([]*TestCase, error) {
 	}
 	defer file.Close()
 
-	testDir := filepath.Dir(filepath.Dir(path)) // Go up from tests/ to harfbuzz-tests/
+	fileDir := filepath.Dir(path)
 	var tests []*TestCase
 	scanner := bufio.NewScanner(file)
 	lineNum := 0
@@ -560,7 +581,7 @@ func loadTestFile(path string) ([]*TestCase, error) {
 			continue
 		}
 
-		tc, err := parseTestLine(line, testDir)
+		tc, err := parseTestLine(line, fileDir)
 		if err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, lineNum, err)
 		}
@@ -628,43 +649,52 @@ func runTest(tc *TestCase, t *testing.T) (passed bool, skipReason string, err er
 	}
 
 	// Create buffer and add input
-	buf := ot.NewBuffer()
-	codepoints := make([]ot.Codepoint, len(tc.Input))
-	for i, r := range tc.Input {
-		codepoints[i] = ot.Codepoint(r)
-	}
-	buf.AddCodepoints(codepoints)
-	buf.NotFoundVSGlyph = tc.Options.NotFoundVSGlyph
-	// Set BOT|EOT flags only if explicitly requested (hb-shape defaults to false)
-	if tc.Options.BOT {
-		buf.Flags |= ot.BufferFlagBOT
-	}
-	if tc.Options.EOT {
-		buf.Flags |= ot.BufferFlagEOT
-	}
-	// Set pre/post context for Arabic joining
-	if len(tc.Options.UnicodesBefore) > 0 {
-		buf.PreContext = make([]ot.Codepoint, len(tc.Options.UnicodesBefore))
-		for i, r := range tc.Options.UnicodesBefore {
-			buf.PreContext[i] = ot.Codepoint(r)
+	newBuffer := func() *ot.Buffer {
+		buf := ot.NewBuffer()
+		codepoints := make([]ot.Codepoint, len(tc.Input))
+		for i, r := range tc.Input {
+			codepoints[i] = ot.Codepoint(r)
 		}
-	}
-	if len(tc.Options.UnicodesAfter) > 0 {
-		buf.PostContext = make([]ot.Codepoint, len(tc.Options.UnicodesAfter))
-		for i, r := range tc.Options.UnicodesAfter {
-			buf.PostContext[i] = ot.Codepoint(r)
+		buf.AddCodepoints(codepoints)
+		buf.NotFoundVSGlyph = tc.Options.NotFoundVSGlyph
+		// Set BOT|EOT flags only if explicitly requested (hb-shape defaults to false)
+		if tc.Options.BOT {
+			buf.Flags |= ot.BufferFlagBOT
 		}
+		if tc.Options.EOT {
+			buf.Flags |= ot.BufferFlagEOT
+		}
+		// Set pre/post context for Arabic joining
+		if len(tc.Options.UnicodesBefore) > 0 {
+			buf.PreContext = make([]ot.Codepoint, len(tc.Options.UnicodesBefore))
+			for i, r := range tc.Options.UnicodesBefore {
+				buf.PreContext[i] = ot.Codepoint(r)
+			}
+		}
+		if len(tc.Options.UnicodesAfter) > 0 {
+			buf.PostContext = make([]ot.Codepoint, len(tc.Options.UnicodesAfter))
+			for i, r := range tc.Options.UnicodesAfter {
+				buf.PostContext[i] = ot.Codepoint(r)
+			}
+		}
+		buf.Direction = tc.Options.Direction
+		buf.ClusterLevel = tc.Options.ClusterLevel
+		if tc.Options.Script != 0 {
+			buf.Script = tc.Options.Script
+		}
+		if tc.Options.Language != 0 {
+			buf.Language = tc.Options.Language
+			buf.LanguageCandidates = tc.Options.LanguageCandidates
+		}
+		// run-tests.py:283-286 runs every test with --verify --unsafe-to-concat
+		// --safe-to-insert-tatweel. The verification runs separately below, so
+		// that a verify failure (which replaces the result by the
+		// reconstruction) does not hide the glyph comparison.
+		buf.Flags |= ot.BufferFlagProduceUnsafeToConcat | ot.BufferFlagProduceSafeToInsertTatweel
+		buf.GuessSegmentProperties()
+		return buf
 	}
-	buf.Direction = tc.Options.Direction
-	buf.ClusterLevel = tc.Options.ClusterLevel
-	if tc.Options.Script != 0 {
-		buf.Script = tc.Options.Script
-	}
-	if tc.Options.Language != 0 {
-		buf.Language = tc.Options.Language
-		buf.LanguageCandidates = tc.Options.LanguageCandidates
-	}
-	buf.GuessSegmentProperties()
+	buf := newBuffer()
 
 	// Set synthetic bold/slant on the shaper before shaping
 	if tc.Options.FontBold != 0 {
@@ -745,6 +775,7 @@ func runTest(tc *TestCase, t *testing.T) (passed bool, skipReason string, err er
 	}
 
 	// Compare results
+	var flagErr error
 	if len(buf.Info) != len(tc.Expected) {
 		return false, "", fmt.Errorf("glyph count mismatch: got %d, want %d", len(buf.Info), len(tc.Expected))
 	}
@@ -846,9 +877,46 @@ func runTest(tc *TestCase, t *testing.T) (passed bool, skipReason string, err er
 				}
 			}
 		}
+
+		// Check glyph flags (--show-flags)
+		if tc.Options.ShowFlags && flagErr == nil && info.Flags&ot.GlyphFlagDefined != exp.Flags {
+			flagErr = fmt.Errorf("glyph %d (%s) flags: got %X, want %X\n  got:  %s",
+				i, exp.Name, info.Flags&ot.GlyphFlagDefined, exp.Flags, formatFlags(buf))
+		}
+	}
+	if flagErr != nil {
+		return false, "", &flagFailure{flagErr}
+	}
+
+	// --verify, see above
+	vbuf := newBuffer()
+	vbuf.Flags |= ot.BufferFlagVerify
+	shaper.Shape(vbuf, tc.Options.Features)
+	if vbuf.VerifyError != nil {
+		return false, "", &flagFailure{vbuf.VerifyError}
 	}
 
 	return true, "", nil
+}
+
+// flagFailure is a test failure caused by the glyph flags alone: the
+// glyphs and positions match, the flags differ from --show-flags or the
+// --verify check failed.
+type flagFailure struct{ err error }
+
+func (f *flagFailure) Error() string { return f.err.Error() }
+
+// formatFlags prints the glyph flags of a shaped buffer like the
+// expected output.
+func formatFlags(buf *ot.Buffer) string {
+	parts := make([]string, len(buf.Info))
+	for i, info := range buf.Info {
+		parts[i] = fmt.Sprintf("%d", info.GlyphID)
+		if f := info.Flags & ot.GlyphFlagDefined; f != 0 {
+			parts[i] += fmt.Sprintf("#%X", uint32(f))
+		}
+	}
+	return "[" + strings.Join(parts, "|") + "]"
 }
 
 // TestHarfBuzzShapeTests runs all HarfBuzz shape tests
@@ -863,16 +931,50 @@ var knownFailures = map[string]int{
 	"macos.tests":    5, // macOS-specific glyph substitutions
 }
 
+// knownFlagFailures lists test files whose glyphs are right but whose
+// glyph flags are not yet (textshape#4): flags different from
+// --show-flags, or the --verify check fails.
+var knownFlagFailures = map[string]int{
+	"macos.tests": 1,
+}
+
 func TestHarfBuzzShapeTests(t *testing.T) {
-	testsDir := "tests"
+	runShapeSuite(t, "tests", knownFailures, knownFlagFailures)
+}
+
+// flagSuiteKnownFailures and flagSuiteKnownFlagFailures are the known
+// failures of the generated glyph flag tests in flags/ (cmd/gen-flag-tests,
+// textshape#4): glyph failures (AAT) and flag failures.
+var flagSuiteKnownFailures = map[string]int{
+	"aat-morx.tests": 1, // AAT, see knownFailures
+	"aat-trak.tests": 8, // AAT, see knownFailures
+	"harfbust.tests": 3, // see knownFailures
+	"macos.tests":    4, // AAT, see knownFailures
+}
+
+var flagSuiteKnownFlagFailures = map[string]int{
+	"macos.tests": 5,
+	// HarfBuzz shapes Mongolian with the USE shaper, whose syllables make
+	// ZWNJ unsafe to break; textshape still uses the Arabic shaper.
+	"mongolian-variation-selector.tests": 1,
+}
+
+// TestHarfBuzzFlagTests runs the glyph flag tests generated from
+// hb-shape --show-flags of HarfBuzz main.
+func TestHarfBuzzFlagTests(t *testing.T) {
+	runShapeSuite(t, "flags", flagSuiteKnownFailures, flagSuiteKnownFlagFailures)
+}
+
+func runShapeSuite(t *testing.T, testsDir string, knownFailures, knownFlagFailures map[string]int) {
 
 	entries, err := os.ReadDir(testsDir)
 	if err != nil {
 		t.Fatalf("Failed to read tests directory: %v", err)
 	}
 
-	var totalTests, passedTests, skippedTests, failedTests int
+	var totalTests, passedTests, skippedTests, failedTests, flagFailedTests int
 	failedByFile := make(map[string]int)
+	flagFailedByFile := make(map[string]int)
 	passedByFile := make(map[string]int)
 	skippedByFile := make(map[string]int)
 
@@ -898,6 +1000,15 @@ func TestHarfBuzzShapeTests(t *testing.T) {
 				continue
 			}
 
+			var ff *flagFailure
+			if errors.As(err, &ff) {
+				flagFailedTests++
+				flagFailedByFile[entry.Name()]++
+				if testing.Verbose() && os.Getenv("HB_FLAGS_VERBOSE") == "1" {
+					t.Logf("FLAGS %s:%d: %v\n  Input: %s", tc.SourceFile, tc.SourceLine, err, tc.OriginalLine)
+				}
+				continue
+			}
 			if err != nil {
 				failedTests++
 				failedByFile[entry.Name()]++
@@ -933,6 +1044,7 @@ func TestHarfBuzzShapeTests(t *testing.T) {
 		t.Logf("Passed:  %d (%.1f%%)", passedTests, float64(passedTests)*100/float64(totalTests))
 		t.Logf("Failed:  %d (%.1f%%)", failedTests, float64(failedTests)*100/float64(totalTests))
 		t.Logf("Skipped: %d (%.1f%%)", skippedTests, float64(skippedTests)*100/float64(totalTests))
+		t.Logf("Glyph flags failed (glyphs right): %d", flagFailedTests)
 
 		// Print per-file breakdown for files with failures
 		if len(failedByFile) > 0 {
@@ -961,6 +1073,22 @@ func TestHarfBuzzShapeTests(t *testing.T) {
 			if _, known := knownFailures[file]; !known {
 				t.Errorf("NEW failures in %s: %d tests failed", file, count)
 			}
+		}
+	}
+
+	// The same for the glyph flags (--show-flags and --verify), counted
+	// apart from the glyph failures
+	for file, count := range flagFailedByFile {
+		known := knownFlagFailures[file]
+		if count > known {
+			t.Errorf("FLAG REGRESSION in %s: %d flag failures (known: %d)", file, count, known)
+		} else if count < known {
+			t.Logf("FLAG PROGRESS in %s: %d flag failures (known: %d) — update knownFlagFailures!", file, count, known)
+		}
+	}
+	for file, known := range knownFlagFailures {
+		if flagFailedByFile[file] == 0 && known > 0 {
+			t.Logf("FLAG PROGRESS in %s: 0 flag failures (known: %d) — update knownFlagFailures!", file, known)
 		}
 	}
 }

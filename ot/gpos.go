@@ -714,101 +714,104 @@ func parsePairPosFormat2(data []byte, offset int, pp *PairPos) (*PairPos, error)
 }
 
 // Apply applies pair positioning (kerning).
-// HarfBuzz: PairPosFormat1/PairPosFormat2::apply in GPOS/PairPos*.hh
-// Uses skippy_iter (iter_input) to find the second glyph, skipping marks/bases/ligatures
-// per the lookup flag. This is critical for correct kerning in fonts where marks
-// (or even space with mark class) appear between kerning pairs.
+// HarfBuzz equivalent: OT/Layout/GPOS/PairPosFormat1.hh:145-180,
+// OT/Layout/GPOS/PairPosFormat2.hh:236-386 (apply)
 func (pp *PairPos) Apply(ctx *OTApplyContext) bool {
-	if ctx.Buffer.Idx+1 >= len(ctx.Buffer.Info) {
-		return false
-	}
-
-	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
+	buf := ctx.Buffer
+	glyph := buf.Info[buf.Idx].GlyphID
 	coverageIndex := pp.coverage.GetCoverage(glyph)
 	if coverageIndex == NotCovered {
 		return false
 	}
 
-	// Find the next non-skippable glyph (HarfBuzz: skippy_iter.next())
-	// This skips glyphs based on the lookup flag (IgnoreMarks, IgnoreBaseGlyphs, etc.)
-	nextIdx := -1
-	for j := ctx.Buffer.Idx + 1; j < len(ctx.Buffer.Info); j++ {
-		if shouldSkipGlyph(ctx.Buffer.Info[j].GlyphID, ctx.LookupFlag, ctx.GDEF, ctx.MarkFilteringSet) {
-			continue
-		}
-		// Also skip default ignorables (HarfBuzz: may_skip checks is_default_ignorable)
-		if ctx.Buffer.Info[j].GlyphProps&GlyphPropsDefaultIgnorable != 0 &&
-			ctx.Buffer.Info[j].GlyphProps&GlyphPropsSubstituted == 0 {
-			continue
-		}
-		nextIdx = j
-		break
-	}
-	if nextIdx < 0 {
+	skippyIter := ctx.iterInput()
+	skippyIter.resetFast(buf.Idx)
+	var unsafeTo int
+	if !skippyIter.next(&unsafeTo, 0) {
+		buf.unsafeToConcat(buf.Idx, unsafeTo)
 		return false
 	}
 
-	nextGlyph := ctx.Buffer.Info[nextIdx].GlyphID
-
 	switch pp.format {
 	case 1:
-		return pp.applyFormat1(ctx, coverageIndex, nextGlyph, nextIdx)
+		return pp.applyFormat1(ctx, coverageIndex, skippyIter.idx)
 	case 2:
-		return pp.applyFormat2(ctx, glyph, nextGlyph, nextIdx)
+		return pp.applyFormat2(ctx, glyph, skippyIter.idx)
 	default:
 		return false
 	}
 }
 
-func (pp *PairPos) applyFormat1(ctx *OTApplyContext, coverageIndex uint32, nextGlyph GlyphID, nextIdx int) bool {
-	if int(coverageIndex) >= len(pp.pairSets) {
-		return false
+// applyFormat1 looks up the second glyph in the pair set.
+// HarfBuzz equivalent: OT/Layout/GPOS/PairSet.hh:166-224 (PairSet::apply)
+func (pp *PairPos) applyFormat1(ctx *OTApplyContext, coverageIndex uint32, pos int) bool {
+	buf := ctx.Buffer
+	var pairSet []PairValueRecord
+	if int(coverageIndex) < len(pp.pairSets) {
+		pairSet = pp.pairSets[coverageIndex]
 	}
 
-	pairSet := pp.pairSets[coverageIndex]
-
-	// Binary search for second glyph
+	nextGlyph := buf.Info[pos].GlyphID
 	idx := sort.Search(len(pairSet), func(i int) bool {
 		return pairSet[i].SecondGlyph >= nextGlyph
 	})
-
 	if idx >= len(pairSet) || pairSet[idx].SecondGlyph != nextGlyph {
+		buf.unsafeToConcat(buf.Idx, pos+1)
 		return false
 	}
 
 	record := &pairSet[idx]
-	ctx.AdjustPosition(ctx.Buffer.Idx, &record.Value1)
-	ctx.AdjustPosition(nextIdx, &record.Value2)
+	appliedFirst := pp.valueFormat1 != 0 && ctx.applyValue(buf.Idx, &record.Value1)
+	appliedSecond := pp.valueFormat2 != 0 && ctx.applyValue(pos, &record.Value2)
 
-	// Advance past the second glyph (HarfBuzz: buffer->idx = skippy_iter.idx)
-	if pp.valueFormat2 != 0 {
-		ctx.Buffer.Idx = nextIdx + 1
+	if appliedFirst || appliedSecond {
+		buf.unsafeToBreak(buf.Idx, pos+1)
 	} else {
-		ctx.Buffer.Idx = nextIdx
+		// Even a zero-valued pair record is a concat hazard.
+		buf.unsafeToConcat(buf.Idx, pos+1)
 	}
+
+	if pp.valueFormat2 != 0 {
+		pos++
+		// https://github.com/harfbuzz/harfbuzz/issues/3824
+		// https://github.com/harfbuzz/harfbuzz/issues/3888#issuecomment-1326781116
+		buf.unsafeToBreak(buf.Idx, pos+1)
+	}
+
+	buf.Idx = pos
 	return true
 }
 
-func (pp *PairPos) applyFormat2(ctx *OTApplyContext, glyph, nextGlyph GlyphID, nextIdx int) bool {
+// applyFormat2 applies the class pair value.
+// HarfBuzz equivalent: OT/Layout/GPOS/PairPosFormat2.hh:259-386 (apply,
+// without HB_SPLIT_KERN)
+func (pp *PairPos) applyFormat2(ctx *OTApplyContext, glyph GlyphID, pos int) bool {
+	buf := ctx.Buffer
 	class1 := pp.classDef1.GetClass(glyph)
-	class2 := pp.classDef2.GetClass(nextGlyph)
-
+	class2 := pp.classDef2.GetClass(buf.Info[pos].GlyphID)
 	if class1 >= int(pp.class1Count) || class2 >= int(pp.class2Count) {
+		buf.unsafeToConcat(buf.Idx, pos+1)
 		return false
 	}
 
 	record := &pp.classMatrix[class1][class2]
-	ctx.AdjustPosition(ctx.Buffer.Idx, &record.Value1)
-	ctx.AdjustPosition(nextIdx, &record.Value2)
+	appliedFirst := pp.valueFormat1 != 0 && ctx.applyValue(buf.Idx, &record.Value1)
+	appliedSecond := pp.valueFormat2 != 0 && ctx.applyValue(pos, &record.Value2)
 
-	// HarfBuzz: PairPosFormat2 ALWAYS returns true and advances buffer.idx
-	// to skippy_iter.idx (the second glyph's position).
-	// Even when values are all zero, the pair is "consumed" and buffer advances.
-	if pp.valueFormat2 != 0 {
-		ctx.Buffer.Idx = nextIdx + 1
+	if appliedFirst || appliedSecond {
+		buf.unsafeToBreak(buf.Idx, pos+1)
 	} else {
-		ctx.Buffer.Idx = nextIdx
+		buf.unsafeToConcat(buf.Idx, pos+1)
 	}
+
+	if pp.valueFormat2 != 0 {
+		pos++
+		// https://github.com/harfbuzz/harfbuzz/issues/3824
+		// https://github.com/harfbuzz/harfbuzz/issues/3888#issuecomment-1326781116
+		buf.unsafeToBreak(buf.Idx, pos+1)
+	}
+
+	buf.Idx = pos
 	return true
 }
 
@@ -1006,26 +1009,30 @@ func (cp *CursivePos) Apply(ctx *OTApplyContext) bool {
 	}
 
 	// Go to the immediately previous glyph (skip according to LookupFlag)
-	// HarfBuzz: skippy_iter.prev() - only ONE step back, no loop!
-	// CursivePosFormat1.hh:134-141
-	prevIdx := ctx.PrevGlyph(ctx.Buffer.Idx)
-	if prevIdx < 0 {
+	// HarfBuzz: OT/Layout/GPOS/CursivePosFormat1.hh:283-300
+	skippyIter := ctx.iterInput()
+	skippyIter.resetFast(ctx.Buffer.Idx)
+	var unsafeFrom int
+	if !skippyIter.prev(&unsafeFrom, 0) {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(unsafeFrom, ctx.Buffer.Idx+1)
 		return false
 	}
+	prevIdx := skippyIter.idx
 
 	// Check if previous glyph is in coverage and has an exit anchor
-	// HarfBuzz: CursivePosFormat1.hh:143-149
 	prevCovIndex := cp.coverage.GetCoverage(ctx.Buffer.Info[prevIdx].GlyphID)
-	if prevCovIndex == NotCovered || int(prevCovIndex) >= len(cp.entryExitRecords) {
-		return false
-	}
-	if cp.entryExitRecords[prevCovIndex].ExitAnchor == nil {
+	if prevCovIndex == NotCovered || int(prevCovIndex) >= len(cp.entryExitRecords) ||
+		cp.entryExitRecords[prevCovIndex].ExitAnchor == nil {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(prevIdx, ctx.Buffer.Idx+1)
 		return false
 	}
 	prevRecord := &cp.entryExitRecords[prevCovIndex]
 
 	i := prevIdx
 	j := ctx.Buffer.Idx
+
+	// HarfBuzz: CursivePosFormat1.hh:119 (apply_cursive_attachment)
+	ctx.Buffer.unsafeToBreak(i, j+1)
 
 	// Get anchor coordinates
 	entryX := int32(thisRecord.EntryAnchor.X)
@@ -1824,6 +1831,46 @@ func acceptMarkBase(buf *Buffer, idx int) bool {
 	return false
 }
 
+// findMarkBase searches backwards for the glyph a mark attaches to,
+// using the last_base cache of the context. It reports false, after
+// marking the range unsafe to concat, when there is none.
+// HarfBuzz equivalent: OT/Layout/GPOS/MarkBasePosFormat1.hh:118-158 and
+// OT/Layout/GPOS/MarkLigPosFormat1.hh:94-133 (apply, the search part)
+func (ctx *OTApplyContext) findMarkBase(baseCoverage *Coverage) (int, bool) {
+	buf := ctx.Buffer
+	skippyIter := ctx.iterInput()
+	skippyIter.setLookupProps(LookupFlagIgnoreMarks)
+
+	if ctx.LastBaseUntil > buf.Idx {
+		ctx.LastBaseUntil = 0
+		ctx.LastBase = -1
+	}
+	for j := buf.Idx; j > ctx.LastBaseUntil; j-- {
+		match := skippyIter.match(&buf.Info[j-1], 0)
+		if match == skipMatchMatch {
+			// https://github.com/harfbuzz/harfbuzz/issues/4124
+			if !acceptMarkBase(buf, j-1) &&
+				baseCoverage.GetCoverage(buf.Info[j-1].GlyphID) == NotCovered {
+				match = skipMatchSkip
+			}
+		}
+		if match != skipMatchSkip {
+			if match == skipMatchMatch {
+				ctx.LastBase = j - 1
+			} else {
+				ctx.LastBase = -1
+			}
+			break
+		}
+	}
+	ctx.LastBaseUntil = buf.Idx
+	if ctx.LastBase == -1 {
+		buf.unsafeToConcatFromOutbuffer(0, buf.Idx+1)
+		return 0, false
+	}
+	return ctx.LastBase, true
+}
+
 // HarfBuzz equivalent: MarkBasePosFormat1_2::apply in OT/Layout/GPOS/MarkBasePosFormat1.hh
 func (m *MarkBasePos) Apply(ctx *OTApplyContext) bool {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
@@ -1840,81 +1887,15 @@ func (m *MarkBasePos) Apply(ctx *OTApplyContext) bool {
 	}
 
 	// Search backwards for a non-mark glyph.
-	// HarfBuzz equivalent: MarkBasePosFormat1.hh lines 119-152
-	// Uses last_base/last_base_until cache to avoid O(n^2) behavior.
-
-	// Reset cache if we've moved backwards in buffer
-	// HarfBuzz: lines 125-129
-	if ctx.LastBaseUntil > ctx.Buffer.Idx {
-		ctx.LastBaseUntil = 0
-		ctx.LastBase = -1
-	}
-
-	// Search from current position down to last_base_until
-	// HarfBuzz: lines 130-146
-	for j := ctx.Buffer.Idx; j > ctx.LastBaseUntil; j-- {
-		info := &ctx.Buffer.Info[j-1]
-		candidateGlyph := info.GlyphID
-
-		// Check if this glyph should be skipped
-		// HarfBuzz equivalent: skippy_iter.match() which calls may_skip()
-		skip := false
-
-		// 1. Skip marks (GDEF class 3)
-		// HarfBuzz: check_glyph_property with LookupFlag::IgnoreMarks
-		if ctx.GDEF != nil {
-			glyphClass := ctx.GDEF.GetGlyphClass(candidateGlyph)
-			if glyphClass == 3 { // Mark
-				skip = true
-			}
-		}
-
-		// 2. Skip ALL default ignorables for GPOS (including ZWNJ and ZWJ)
-		// HarfBuzz equivalent: may_skip() in hb-ot-layout-gsubgpos.hh:463-467
-		// For GPOS (table_index==1): ignore_zwnj=true, ignore_hidden=true
-		// So ALL default ignorables are skipped unconditionally.
-		if !skip && (info.GlyphProps&GlyphPropsDefaultIgnorable) != 0 &&
-			(info.GlyphProps&GlyphPropsSubstituted) == 0 {
-			skip = true
-		}
-
-		if !skip {
-			// Found a non-mark, non-ignorable glyph - check accept() and coverage
-			// HarfBuzz: if (!accept(buffer, j-1) && NOT_COVERED == baseCoverage.get_coverage(...))
-			//           then treat as SKIP
-			// https://github.com/harfbuzz/harfbuzz/issues/4124
-			if !acceptMarkBase(ctx.Buffer, j-1) {
-				if m.baseCoverage.GetCoverage(candidateGlyph) == NotCovered {
-					skip = true
-				}
-			}
-		}
-
-		if !skip {
-			// This is our base candidate
-			ctx.LastBase = j - 1
-			break
-		}
-	}
-
-	// Update cache: we've searched up to current index
-	// HarfBuzz: line 147
-	ctx.LastBaseUntil = ctx.Buffer.Idx
-
-	// Check if we found a base
-	// HarfBuzz: lines 148-152
-	if ctx.LastBase == -1 {
+	baseIdx, ok := ctx.findMarkBase(m.baseCoverage)
+	if !ok {
 		return false
 	}
 
-	baseIdx := ctx.LastBase
-
-	// Check if the candidate base is in baseCoverage
-	// CRITICAL: If not in coverage, return false - DO NOT keep searching!
-	// This matches HarfBuzz behavior (lines 159-164 of MarkBasePosFormat1.hh)
 	baseGlyph := ctx.Buffer.Info[baseIdx].GlyphID
 	baseIndex := m.baseCoverage.GetCoverage(baseGlyph)
 	if baseIndex == NotCovered {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(baseIdx, ctx.Buffer.Idx+1)
 		return false
 	}
 
@@ -1928,6 +1909,9 @@ func (m *MarkBasePos) Apply(ctx *OTApplyContext) bool {
 	if baseAnchor == nil {
 		return false
 	}
+
+	// HarfBuzz: OT/Layout/GPOS/MarkArray.hh:49 (apply_mark_attachment)
+	ctx.Buffer.unsafeToBreak(baseIdx, ctx.Buffer.Idx+1)
 
 	// Calculate position offset: mark should be placed at baseAnchor - markAnchor
 	// HarfBuzz: Scales anchor coordinates with em_fscale_x/y then rounds
@@ -2251,62 +2235,17 @@ func (m *MarkLigPos) Apply(ctx *OTApplyContext) bool {
 	}
 
 	// Now we search backwards for a non-mark glyph.
-	// HarfBuzz: skippy_iter.set_lookup_props(LookupFlag::IgnoreMarks) + last_base cache
-	// Uses the same last_base/last_base_until cache as MarkBasePos.
-
-	// Reset cache if we've moved backwards in buffer
-	// HarfBuzz: lines 107-111
-	if ctx.LastBaseUntil > ctx.Buffer.Idx {
-		ctx.LastBaseUntil = 0
-		ctx.LastBase = -1
-	}
-
-	// Search from current position down to last_base_until
-	// HarfBuzz: lines 113-121
-	for j := ctx.Buffer.Idx; j > ctx.LastBaseUntil; j-- {
-		info := &ctx.Buffer.Info[j-1]
-		candidateGlyph := info.GlyphID
-
-		// Skip marks (GDEF class 3)
-		// HarfBuzz: skippy_iter with LookupFlag::IgnoreMarks
-		skip := false
-		if ctx.GDEF != nil {
-			glyphClass := ctx.GDEF.GetGlyphClass(candidateGlyph)
-			if glyphClass == 3 { // Mark
-				skip = true
-			}
-		}
-
-		// Skip ALL default ignorables for GPOS
-		// HarfBuzz: may_skip() with ignore_zwnj=true, ignore_hidden=true for GPOS
-		if !skip && (info.GlyphProps&GlyphPropsDefaultIgnorable) != 0 &&
-			(info.GlyphProps&GlyphPropsSubstituted) == 0 {
-			skip = true
-		}
-
-		if !skip {
-			ctx.LastBase = j - 1
-			break
-		}
-	}
-
-	// Update cache
-	// HarfBuzz: line 122
-	ctx.LastBaseUntil = ctx.Buffer.Idx
-
-	if ctx.LastBase == -1 {
+	idx, ok := ctx.findMarkBase(m.ligatureCoverage)
+	if !ok {
 		return false
 	}
 
-	idx := ctx.LastBase
-
 	// HarfBuzz: "Checking that matched glyph is actually a ligature by GDEF is too strong; disabled"
-	// (line 131-132)
 
 	// Check ligature coverage
-	// HarfBuzz: lines 134-139
 	ligIndex := m.ligatureCoverage.GetCoverage(ctx.Buffer.Info[idx].GlyphID)
 	if ligIndex == NotCovered {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(idx, ctx.Buffer.Idx+1)
 		return false
 	}
 
@@ -2316,6 +2255,7 @@ func (m *MarkLigPos) Apply(ctx *OTApplyContext) bool {
 
 	ligAttach := m.ligatureArray.Attachments[ligIndex]
 	if ligAttach == nil || ligAttach.ComponentCount == 0 {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(idx, ctx.Buffer.Idx+1)
 		return false
 	}
 
@@ -2351,6 +2291,9 @@ func (m *MarkLigPos) Apply(ctx *OTApplyContext) bool {
 	if ligAnchor == nil {
 		return false
 	}
+
+	// HarfBuzz: OT/Layout/GPOS/MarkArray.hh:49 (apply_mark_attachment)
+	ctx.Buffer.unsafeToBreak(idx, ctx.Buffer.Idx+1)
 
 	// Calculate position offset: mark placed at ligAnchor - markAnchor
 	// HarfBuzz: markArray.apply() computes baseAnchor - markAnchor
@@ -2468,43 +2411,22 @@ func (m *MarkMarkPos) Apply(ctx *OTApplyContext) bool {
 		return false
 	}
 
-	// Search backwards for a mark2 glyph
-	// Unlike MarkBasePos, we're looking for another mark, not a base glyph
-	// HarfBuzz equivalent: MarkMarkPosFormat1.hh lines 97-130
-	mark2Idx := -1
-	for j := ctx.Buffer.Idx - 1; j >= 0; j-- {
-		info := &ctx.Buffer.Info[j]
-
-		// Skip ALL default ignorables (not just hidden ones) for GPOS
-		// HarfBuzz: may_skip() with ignore_hidden=true (GPOS table)
-		// See hb-ot-layout-gsubgpos.hh lines 463-467
-		// For GPOS: ignore_hidden=true, so (ignore_hidden || !is_hidden) is ALWAYS true
-		// This means ALL default ignorables are skipped, regardless of hidden flag
-		// Note: ZWNJ/ZWJ are handled separately via GlyphProps flags
-		if (info.GlyphProps&GlyphPropsDefaultIgnorable) != 0 &&
-			(info.GlyphProps&GlyphPropsSubstituted) == 0 &&
-			(info.GlyphProps&GlyphPropsZWNJ) == 0 &&
-			(info.GlyphProps&GlyphPropsZWJ) == 0 {
-			continue
-		}
-
-		// Check if this glyph is a mark2 (in mark2Coverage)
-		if m.mark2Coverage.GetCoverage(info.GlyphID) != NotCovered {
-			mark2Idx = j
-			break
-		}
-
-		// Stop if we hit a non-mark glyph (base or ligature)
-		// HarfBuzz: _hb_glyph_info_is_mark() in hb-ot-layout.hh:547-550
-		// Uses GlyphProps which works even without GDEF (props are set from coverage)
-		if !info.IsMark() {
-			break
-		}
-	}
-
-	if mark2Idx < 0 {
+	// Now we search backwards for a suitable mark glyph until a non-mark
+	// glyph.
+	// HarfBuzz: OT/Layout/GPOS/MarkMarkPosFormat1.hh:84-101
+	skippyIter := ctx.iterInput()
+	skippyIter.resetFast(ctx.Buffer.Idx)
+	skippyIter.setLookupProps(ctx.LookupFlag &^ (LookupFlagIgnoreBaseGlyphs | LookupFlagIgnoreLigatures | LookupFlagIgnoreMarks))
+	var unsafeFrom int
+	if !skippyIter.prev(&unsafeFrom, 0) {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(unsafeFrom, ctx.Buffer.Idx+1)
 		return false
 	}
+	if !ctx.Buffer.Info[skippyIter.idx].IsMark() {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(skippyIter.idx, ctx.Buffer.Idx+1)
+		return false
+	}
+	mark2Idx := skippyIter.idx
 
 	// Ligature ID/component check: ensure mark1 and mark2 belong together.
 	// HarfBuzz: MarkMarkPosFormat1.hh lines 121-143
@@ -2531,12 +2453,15 @@ func (m *MarkMarkPos) Apply(ctx *OTApplyContext) bool {
 		}
 	}
 	if !good {
+		// Didn't match.
+		ctx.Buffer.unsafeToConcatFromOutbuffer(mark2Idx, ctx.Buffer.Idx+1)
 		return false
 	}
 
 	mark2Glyph := ctx.Buffer.Info[mark2Idx].GlyphID
 	mark2Index := m.mark2Coverage.GetCoverage(mark2Glyph)
 	if mark2Index == NotCovered {
+		ctx.Buffer.unsafeToConcatFromOutbuffer(mark2Idx, ctx.Buffer.Idx+1)
 		return false
 	}
 
@@ -2550,6 +2475,9 @@ func (m *MarkMarkPos) Apply(ctx *OTApplyContext) bool {
 	if mark2Anchor == nil {
 		return false
 	}
+
+	// HarfBuzz: OT/Layout/GPOS/MarkArray.hh:49 (apply_mark_attachment)
+	ctx.Buffer.unsafeToBreak(mark2Idx, ctx.Buffer.Idx+1)
 
 	// Calculate position offset: mark1 should be placed at mark2Anchor - mark1Anchor
 	// HarfBuzz: Scales anchor coordinates with em_fscale_x/y then rounds
@@ -2888,6 +2816,7 @@ func (cp *ContextPos) Apply(ctx *OTApplyContext) bool {
 }
 
 // applyFormat1 applies ContextPosFormat1 (simple glyph context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:3852-3866 (ContextFormat1_4::apply)
 func (cp *ContextPos) applyFormat1(ctx *OTApplyContext) bool {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	coverageIndex := cp.coverage.GetCoverage(glyph)
@@ -2895,172 +2824,81 @@ func (cp *ContextPos) applyFormat1(ctx *OTApplyContext) bool {
 		return false
 	}
 
-	if int(coverageIndex) >= len(cp.ruleSets) {
-		return false
+	var rules []GPOSContextRule
+	if int(coverageIndex) < len(cp.ruleSets) {
+		rules = cp.ruleSets[coverageIndex]
 	}
-
-	ruleSet := cp.ruleSets[coverageIndex]
-	for _, rule := range ruleSet {
-		if cp.matchRuleFormat1(ctx, &rule) {
-			inputLen := len(rule.Input) + 1
-			cp.applyLookups(ctx, rule.LookupRecords, inputLen)
-			matchEnd := ctx.MatchPositions[inputLen-1] + 1
-			ctx.MatchPositions = nil
-			ctx.Buffer.Idx = matchEnd
-			return true
-		}
-	}
-
-	return false
-}
-
-func (cp *ContextPos) matchRuleFormat1(ctx *OTApplyContext, rule *GPOSContextRule) bool {
-	inputLen := len(rule.Input) + 1
-	bufLen := len(ctx.Buffer.Info)
-
-	// Match input sequence using skippy-iteration
-	// HarfBuzz: match_input() in hb-ot-layout-gsubgpos.hh:1311-1400
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-	pos := ctx.Buffer.Idx
-	for i, glyph := range rule.Input {
-		found := false
-		for pos < bufLen-1 {
-			pos++
-			skip := ctx.MaySkip(pos, false)
-			if skip == SkipYes {
-				continue
-			}
-			if ctx.Buffer.Info[pos].GlyphID == glyph {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-
-	ctx.MatchPositions = matchPositions
-	return true
+	return cp.applyRuleSet(ctx, rules, matchGlyph)
 }
 
 // applyFormat2 applies ContextPosFormat2 (class-based context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:4142-4165 (ContextFormat2_5::_apply)
 func (cp *ContextPos) applyFormat2(ctx *OTApplyContext) bool {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	if cp.coverage.GetCoverage(glyph) == NotCovered {
 		return false
 	}
 
-	classIndex := cp.classDef.GetClass(glyph)
-	if classIndex >= len(cp.ruleSets) {
-		return false
+	var rules []GPOSContextRule
+	if inputClass := cp.classDef.GetClass(glyph); inputClass >= 0 && inputClass < len(cp.ruleSets) {
+		rules = cp.ruleSets[inputClass]
 	}
-
-	ruleSet := cp.ruleSets[classIndex]
-	for _, rule := range ruleSet {
-		if cp.matchRuleFormat2(ctx, &rule) {
-			inputLen := len(rule.Input) + 1
-			cp.applyLookups(ctx, rule.LookupRecords, inputLen)
-			matchEnd := ctx.MatchPositions[inputLen-1] + 1
-			ctx.MatchPositions = nil
-			ctx.Buffer.Idx = matchEnd
-			return true
-		}
-	}
-
-	return false
+	return cp.applyRuleSet(ctx, rules, classMatchFunc(cp.classDef))
 }
 
-func (cp *ContextPos) matchRuleFormat2(ctx *OTApplyContext, rule *GPOSContextRule) bool {
-	inputLen := len(rule.Input) + 1
-	bufLen := len(ctx.Buffer.Info)
-
-	// Match input sequence using skippy-iteration
-	// HarfBuzz: match_input() in hb-ot-layout-gsubgpos.hh:1311-1400
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-	pos := ctx.Buffer.Idx
-	for i, classValue := range rule.Input {
-		found := false
-		for pos < bufLen-1 {
-			pos++
-			skip := ctx.MaySkip(pos, false)
-			if skip == SkipYes {
-				continue
-			}
-			glyphClass := cp.classDef.GetClass(ctx.Buffer.Info[pos].GlyphID)
-			if glyphClass == int(classValue) {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-
-	ctx.MatchPositions = matchPositions
-	return true
+// applyRuleSet applies the first matching rule of a rule set.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:3354-3361 (Rule::apply)
+// called from RuleSet::apply
+func (cp *ContextPos) applyRuleSet(ctx *OTApplyContext, rules []GPOSContextRule, matchFunc skipMatchFunc) bool {
+	return ctx.ruleSetApply(len(rules),
+		func(i int) []uint16 { return rules[i].Input },
+		func(i int) bool {
+			return ctx.contextApplyLookup(rules[i].Input, matchFunc, func(count int) {
+				ctx.applyLookupGPOS(rules[i].LookupRecords, count)
+			})
+		},
+		matchFunc)
 }
 
 // applyFormat3 applies ContextPosFormat3 (coverage-based context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:4374-4391 (ContextFormat3::apply)
 func (cp *ContextPos) applyFormat3(ctx *OTApplyContext) bool {
 	inputLen := len(cp.inputCoverages)
 	if inputLen == 0 {
 		return false
 	}
-
-	if ctx.Buffer.Idx+inputLen > len(ctx.Buffer.Info) {
+	if cp.inputCoverages[0].GetCoverage(ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID) == NotCovered {
 		return false
 	}
 
-	// Check all input coverages
-	for i, cov := range cp.inputCoverages {
-		if cov.GetCoverage(ctx.Buffer.Info[ctx.Buffer.Idx+i].GlyphID) == NotCovered {
-			return false
-		}
-	}
-
-	cp.applyLookups(ctx, cp.lookupRecords, inputLen)
-	ctx.Buffer.Idx += inputLen
-	return true
+	return ctx.contextApplyLookup(coverageIndices(1, inputLen), coverageMatchFunc(cp.inputCoverages), func(count int) {
+		ctx.applyLookupGPOS(cp.lookupRecords, count)
+	})
 }
 
-// applyLookups applies nested lookups for ContextPos.
-// HarfBuzz equivalent: apply_lookup() in hb-ot-layout-gsubgpos.hh:1788-1909
-// Uses ctx.Recurse() for HarfBuzz-conformant nested lookup application.
-func (cp *ContextPos) applyLookups(ctx *OTApplyContext, lookupRecords []GPOSLookupRecord, inputLen int) {
-	// Save original buffer index
-	originalIdx := ctx.Buffer.Idx
+// applyLookupGPOS applies the lookup records of a matched GPOS context
+// at the match positions and moves to the end of the match. GPOS has
+// no output buffer and nested lookups do not change the buffer length.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:2885-2990 (apply_lookup)
+func (ctx *OTApplyContext) applyLookupGPOS(lookupRecords []GPOSLookupRecord, count int) {
+	buf := ctx.Buffer
+	// Nested context lookups reuse ctx.MatchPositions.
+	positions := append([]int(nil), ctx.MatchPositions[:count]...)
+	end := positions[count-1] + 1
 
 	for _, record := range lookupRecords {
 		idx := int(record.SequenceIndex)
-		if idx >= inputLen {
+		if idx >= count {
 			continue
 		}
-
-		// HarfBuzz: buffer->move_to(c->match_positions.arrayZ[idx])
-		// For Format1/2, match positions are consecutive
-		ctx.Buffer.Idx = originalIdx + idx
-
-		// Apply nested lookup using ctx.Recurse()
-		// HarfBuzz equivalent: recurse(r.lookupListIndex)
+		if positions[idx] >= len(buf.Info) {
+			continue
+		}
+		buf.Idx = positions[idx]
 		ctx.Recurse(int(record.LookupIndex))
 	}
 
-	// Restore original buffer index
-	ctx.Buffer.Idx = originalIdx
+	buf.Idx = end
 }
 
 // --- Chaining Context Positioning (Type 8) ---
@@ -3466,6 +3304,7 @@ func (ccp *ChainContextPos) Apply(ctx *OTApplyContext) bool {
 }
 
 // applyFormat1 applies ChainContextPosFormat1 (simple glyph context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:5537-5553 (ChainContextFormat1_4::apply)
 func (ccp *ChainContextPos) applyFormat1(ctx *OTApplyContext) bool {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	coverageIndex := ccp.coverage.GetCoverage(glyph)
@@ -3473,400 +3312,67 @@ func (ccp *ChainContextPos) applyFormat1(ctx *OTApplyContext) bool {
 		return false
 	}
 
-	if int(coverageIndex) >= len(ccp.chainRuleSets) {
-		return false
+	var rules []GPOSChainRule
+	if int(coverageIndex) < len(ccp.chainRuleSets) {
+		rules = ccp.chainRuleSets[coverageIndex]
 	}
-
-	ruleSet := ccp.chainRuleSets[coverageIndex]
-	for _, rule := range ruleSet {
-		if ccp.matchRuleFormat1(ctx, &rule) {
-			inputLen := len(rule.Input) + 1
-			ccp.applyLookups(ctx, rule.LookupRecords, inputLen)
-			matchEnd := ctx.MatchPositions[inputLen-1] + 1
-			ctx.MatchPositions = nil
-			ctx.Buffer.Idx = matchEnd
-			return true
-		}
-	}
-
-	return false
-}
-
-func (ccp *ChainContextPos) matchRuleFormat1(ctx *OTApplyContext, rule *GPOSChainRule) bool {
-	inputLen := len(rule.Input) + 1
-	bufLen := len(ctx.Buffer.Info)
-
-	// Match input sequence using skippy-iteration (starting from second glyph)
-	// HarfBuzz: match_input() in hb-ot-layout-gsubgpos.hh:1311-1400
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-	pos := ctx.Buffer.Idx
-	for i, glyph := range rule.Input {
-		found := false
-		for pos < bufLen-1 {
-			pos++
-			skip := ctx.MaySkip(pos, false) // context_match=false for input matching
-			if skip == SkipYes {
-				continue
-			}
-			if ctx.Buffer.Info[pos].GlyphID == glyph {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-
-	// Check lookahead using skippy-iteration
-	// HarfBuzz: match_lookahead() in hb-ot-layout-gsubgpos.hh:1607-1637
-	lookaheadPos := pos
-	for _, glyph := range rule.Lookahead {
-		found := false
-		for lookaheadPos < bufLen-1 {
-			lookaheadPos++
-			skip := ctx.MaySkip(lookaheadPos, true) // context_match=true
-			if skip == SkipYes {
-				continue
-			}
-			if ctx.Buffer.Info[lookaheadPos].GlyphID == glyph {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-	}
-
-	// Check backtrack using skippy-iteration (in reverse order)
-	// HarfBuzz: match_backtrack() in hb-ot-layout-gsubgpos.hh:1569-1601
-	backtrackPos := ctx.Buffer.Idx
-	for _, glyph := range rule.Backtrack {
-		found := false
-		for backtrackPos > 0 {
-			backtrackPos--
-			info := &ctx.Buffer.Info[backtrackPos]
-			skip := ctx.MaySkipInfo(info, true) // context_match=true
-			if skip == SkipYes {
-				continue
-			}
-			if info.GlyphID == glyph {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-	}
-
-	// Store match positions for use in applyLookups
-	ctx.MatchPositions = matchPositions
-	return true
+	return ccp.applyChainRuleSet(ctx, rules, [3]skipMatchFunc{matchGlyph, matchGlyph, matchGlyph})
 }
 
 // applyFormat2 applies ChainContextPosFormat2 (class-based context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:5872-5900 (ChainContextFormat2_5::_apply)
 func (ccp *ChainContextPos) applyFormat2(ctx *OTApplyContext) bool {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	if ccp.coverage.GetCoverage(glyph) == NotCovered {
 		return false
 	}
 
-	classIndex := ccp.inputClassDef.GetClass(glyph)
-	if classIndex >= len(ccp.chainRuleSets) {
-		return false
+	var rules []GPOSChainRule
+	if inputClass := ccp.inputClassDef.GetClass(glyph); inputClass >= 0 && inputClass < len(ccp.chainRuleSets) {
+		rules = ccp.chainRuleSets[inputClass]
 	}
-
-	ruleSet := ccp.chainRuleSets[classIndex]
-	for _, rule := range ruleSet {
-		if ccp.matchRuleFormat2(ctx, &rule) {
-			inputLen := len(rule.Input) + 1
-			ccp.applyLookups(ctx, rule.LookupRecords, inputLen)
-			// Advance past matched glyphs (use matchPositions for skippy-aware end)
-			matchEnd := ctx.MatchPositions[inputLen-1] + 1
-			ctx.MatchPositions = nil
-			ctx.Buffer.Idx = matchEnd
-			return true
-		}
-	}
-
-	return false
+	return ccp.applyChainRuleSet(ctx, rules, [3]skipMatchFunc{
+		classMatchFunc(ccp.backtrackClassDef),
+		classMatchFunc(ccp.inputClassDef),
+		classMatchFunc(ccp.lookaheadClassDef),
+	})
 }
 
-func (ccp *ChainContextPos) matchRuleFormat2(ctx *OTApplyContext, rule *GPOSChainRule) bool {
-	inputLen := len(rule.Input) + 1
-	bufLen := len(ctx.Buffer.Info)
-
-	// Match input sequence using skippy-iteration (starting from second glyph)
-	// HarfBuzz: match_input() in hb-ot-layout-gsubgpos.hh:1311-1400
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-	pos := ctx.Buffer.Idx
-	for i := 0; i < len(rule.Input); i++ {
-		found := false
-		for pos < bufLen-1 {
-			pos++
-			skip := ctx.MaySkip(pos, false) // context_match=false for input matching
-			if skip == SkipYes {
-				continue
-			}
-			glyphClass := ccp.inputClassDef.GetClass(ctx.Buffer.Info[pos].GlyphID)
-			if glyphClass == int(rule.Input[i]) {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-	matchEnd := pos + 1
-
-	// Check lookahead classes using skippy-iteration
-	// HarfBuzz: match_lookahead() in hb-ot-layout-gsubgpos.hh:1607-1637
-	lookaheadPos := pos
-	for _, classValue := range rule.Lookahead {
-		found := false
-		for lookaheadPos < bufLen-1 {
-			lookaheadPos++
-			skip := ctx.MaySkip(lookaheadPos, true) // context_match=true
-			if skip == SkipYes {
-				continue
-			}
-			glyphClass := ccp.lookaheadClassDef.GetClass(ctx.Buffer.Info[lookaheadPos].GlyphID)
-			if glyphClass == int(classValue) {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-	}
-
-	// Check backtrack classes using skippy-iteration (in reverse order)
-	// HarfBuzz: match_backtrack() in hb-ot-layout-gsubgpos.hh:1569-1601
-	backtrackPos := ctx.Buffer.Idx
-	for _, classValue := range rule.Backtrack {
-		found := false
-		for backtrackPos > 0 {
-			backtrackPos--
-			info := &ctx.Buffer.Info[backtrackPos]
-			skip := ctx.MaySkipInfo(info, true) // context_match=true
-			if skip == SkipYes {
-				continue
-			}
-			glyphClass := ccp.backtrackClassDef.GetClass(info.GlyphID)
-			if glyphClass == int(classValue) {
-				found = true
-				break
-			}
-			if skip == SkipMaybe {
-				continue
-			}
-			return false
-		}
-		if !found {
-			return false
-		}
-	}
-
-	// Store match positions for use in applyLookups
-	ctx.MatchPositions = matchPositions
-	_ = matchEnd
-	return true
+// applyChainRuleSet applies the first matching rule of a chain rule set.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:4956-4968 (ChainRule::apply)
+// called from ChainRuleSet::apply
+func (ccp *ChainContextPos) applyChainRuleSet(ctx *OTApplyContext, rules []GPOSChainRule, matchFuncs [3]skipMatchFunc) bool {
+	return ctx.chainRuleSetApply(len(rules),
+		func(i int) []uint16 { return rules[i].Input },
+		func(i int) []uint16 { return rules[i].Lookahead },
+		func(i int) bool {
+			r := &rules[i]
+			return ctx.chainContextApplyLookup(r.Backtrack, r.Input, r.Lookahead, matchFuncs, func(count int) {
+				ctx.applyLookupGPOS(r.LookupRecords, count)
+			})
+		},
+		matchFuncs[1], matchFuncs[2])
 }
 
 // applyFormat3 applies ChainContextPosFormat3 (coverage-based context).
-// HarfBuzz equivalent: ChainContextFormat3::apply() in hb-ot-layout-gsubgpos.hh
-// Uses skippy-iteration for matching (skips marks/default ignorables per LookupFlag).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:6228-6252 (ChainContextFormat3::apply)
 func (ccp *ChainContextPos) applyFormat3(ctx *OTApplyContext) bool {
 	inputLen := len(ccp.inputCoverages)
 	if inputLen == 0 {
 		return false
 	}
-
-	// Check first coverage (current glyph)
 	if ccp.inputCoverages[0].GetCoverage(ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID) == NotCovered {
 		return false
 	}
 
-	// Build match positions using skippy-iteration (like HarfBuzz match_input)
-	// HarfBuzz: hb-ot-layout-gsubgpos.hh:1311-1400 (match_input)
-	// MatchPositions[0] = ctx.Buffer.Idx (current position)
-	// MatchPositions[1..] = positions of subsequent input glyphs (skipping marks if needed)
-	//
-	// HarfBuzz match() logic:
-	// 1. may_skip == SKIP_YES -> continue (skip)
-	// 2. may_match (coverage check) == YES -> return MATCH
-	// 3. may_match == MAYBE && may_skip == SKIP_NO -> return MATCH
-	// 4. may_skip == SKIP_NO -> return NOT_MATCH (fail)
-	// 5. else (SKIP_MAYBE with non-match) -> continue (skip)
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-
-	// Match remaining input sequence by coverage using skippy-iteration
-	// HarfBuzz: uses iter_input (context_match=false) with coverage matching
-	bufLen := len(ctx.Buffer.Info)
-	pos := ctx.Buffer.Idx
-	for i := 1; i < inputLen; i++ {
-		cov := ccp.inputCoverages[i]
-		found := false
-		for pos < bufLen-1 {
-			pos++
-			skip := ctx.MaySkip(pos, false) // context_match=false for input matching
-			if skip == SkipYes {
-				continue // Definitely skip (e.g., ignored by LookupFlag)
-			}
-			glyph := ctx.Buffer.Info[pos].GlyphID
-			// Check if glyph is in coverage
-			if cov.GetCoverage(glyph) != NotCovered {
-				found = true
-				break // Found matching glyph in coverage
-			}
-			// Not in coverage - can we skip it?
-			if skip == SkipMaybe {
-				continue // Skip default ignorables if not in coverage
-			}
-			// Not in coverage and can't skip -> fail
-			return false
-		}
-		if !found {
-			return false
-		}
-		matchPositions[i] = pos
-	}
-	matchEnd := pos + 1 // End position after last matched input glyph
-
-	// Check lookahead by coverage (continue from last input position)
-	// HarfBuzz: hb-ot-layout-gsubgpos.hh:1607-1637 (match_lookahead)
-	// HarfBuzz: uses iter_context (context_match=true) with coverage matching
-	//
-	// For GPOS: ignore_hidden=true, so CGJ and other hidden default ignorables
-	// are skipped automatically via MaySkip with contextMatch=true.
-	lookaheadPos := pos
-	for _, cov := range ccp.lookaheadCoverages {
-		found := false
-		for lookaheadPos < bufLen-1 {
-			lookaheadPos++
-			skip := ctx.MaySkip(lookaheadPos, true) // context_match=true
-			if skip == SkipYes {
-				continue // Definitely skip (e.g., ignored by LookupFlag)
-			}
-			glyph := ctx.Buffer.Info[lookaheadPos].GlyphID
-			// First check if glyph is in coverage
-			if cov.GetCoverage(glyph) != NotCovered {
-				found = true
-				break // Found matching glyph in coverage
-			}
-			// Not in coverage - can we skip it?
-			if skip == SkipMaybe {
-				continue // Skip default ignorables (like CGJ) if not in coverage
-			}
-			// Not in coverage and can't skip -> fail
-			return false
-		}
-		if !found {
-			return false
-		}
-	}
-
-	// Check backtrack by coverage (in reverse order, starting before current position)
-	// HarfBuzz: hb-ot-layout-gsubgpos.hh:1569-1601 (match_backtrack)
-	// HarfBuzz: uses iter_context (context_match=true) with coverage matching
-	//
-	// Note: For GPOS, we use input buffer (not output buffer like GSUB)
-	// because GPOS doesn't modify glyphs, only positions.
-	backtrackPos := ctx.Buffer.Idx
-	for _, cov := range ccp.backtrackCoverages {
-		found := false
-		for backtrackPos > 0 {
-			backtrackPos--
-			info := &ctx.Buffer.Info[backtrackPos]
-			skip := ctx.MaySkipInfo(info, true) // context_match=true
-			if skip == SkipYes {
-				continue // Definitely skip (e.g., ignored by LookupFlag)
-			}
-			// First check if glyph is in coverage
-			if cov.GetCoverage(info.GlyphID) != NotCovered {
-				found = true
-				break // Found matching glyph in coverage
-			}
-			// Not in coverage - can we skip it?
-			if skip == SkipMaybe {
-				continue // Skip default ignorables (like CGJ) if not in coverage
-			}
-			// Not in coverage and can't skip -> fail
-			return false
-		}
-		if !found {
-			return false
-		}
-	}
-
-	// Store match positions for use in applyLookups
-	ctx.MatchPositions = matchPositions
-
-	ccp.applyLookups(ctx, ccp.lookupRecords, inputLen)
-
-	// Clear match positions to avoid side effects on subsequent lookups
-	ctx.MatchPositions = nil
-
-	ctx.Buffer.Idx = matchEnd
-	return true
-}
-
-// applyLookups applies nested lookups for ChainContextPos.
-// HarfBuzz equivalent: apply_lookup() in hb-ot-layout-gsubgpos.hh:1788-1909
-// Uses ctx.Recurse() for HarfBuzz-conformant nested lookup application.
-func (ccp *ChainContextPos) applyLookups(ctx *OTApplyContext, lookupRecords []GPOSLookupRecord, inputLen int) {
-	// Save original buffer index
-	originalIdx := ctx.Buffer.Idx
-
-	for _, record := range lookupRecords {
-		idx := int(record.SequenceIndex)
-		if idx >= inputLen {
-			continue
-		}
-
-		// HarfBuzz: buffer->move_to(c->match_positions.arrayZ[idx])
-		// Use stored match positions from context matching (accounts for skipped glyphs)
-		if ctx.MatchPositions != nil && idx < len(ctx.MatchPositions) {
-			ctx.Buffer.Idx = ctx.MatchPositions[idx]
-		} else {
-			// Fallback for Format1/2 where match positions may not be stored
-			ctx.Buffer.Idx = originalIdx + idx
-		}
-
-		// Apply nested lookup using ctx.Recurse()
-		// HarfBuzz equivalent: recurse(r.lookupListIndex)
-		ctx.Recurse(int(record.LookupIndex))
-	}
-
-	// Restore original buffer index
-	ctx.Buffer.Idx = originalIdx
+	return ctx.chainContextApplyLookup(
+		coverageIndices(0, len(ccp.backtrackCoverages)),
+		coverageIndices(1, inputLen),
+		coverageIndices(0, len(ccp.lookaheadCoverages)),
+		[3]skipMatchFunc{
+			coverageMatchFunc(ccp.backtrackCoverages),
+			coverageMatchFunc(ccp.inputCoverages),
+			coverageMatchFunc(ccp.lookaheadCoverages),
+		},
+		func(count int) { ctx.applyLookupGPOS(ccp.lookupRecords, count) })
 }

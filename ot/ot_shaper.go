@@ -254,7 +254,9 @@ func SelectShaper(script Tag, direction Direction) *OTShaper {
 		}
 		return DefaultShaper
 
-	// Mongolian and related (uses Arabic joining but different direction)
+	// Mongolian and Phags-pa: HarfBuzz uses the USE shaper
+	// (hb-ot-shaper.hh:279, 301); textshape shapes them with the Arabic
+	// shaper until its USE path applies the features in HarfBuzz' stages.
 	case MakeTag('M', 'o', 'n', 'g'), // Mongolian
 		MakeTag('P', 'h', 'a', 'g'): // Phags-pa
 		return ArabicShaper

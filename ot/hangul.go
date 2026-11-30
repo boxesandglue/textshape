@@ -89,7 +89,7 @@ func (s *Shaper) isZeroWidthChar(u Codepoint) bool {
 }
 
 // preprocessTextHangul implements Hangul Jamo composition/decomposition.
-// HarfBuzz equivalent: preprocess_text_hangul() in hb-ot-shaper-hangul.cc:129-300
+// HarfBuzz equivalent: preprocess_text_hangul() in hb-ot-shaper-hangul.cc:143-413
 func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 	count := buf.Len()
 	if count == 0 {
@@ -106,9 +106,11 @@ func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 		if isHangulTone(u) {
 			// Tone mark handling
 			if start < end && end == buf.outLen {
+				// Tone mark follows a valid syllable; move it in front, unless it's zero width.
+				buf.unsafeToBreakFromOutbuffer(start, buf.Idx)
 				buf.nextGlyph()
 				if !s.isZeroWidthChar(u) {
-					mergeOutClusters(buf, start, end+1)
+					buf.mergeOutClusters(start, end+1)
 					// Move tone mark before the syllable
 					tone := buf.outInfo[end]
 					copy(buf.outInfo[start+1:end+1], buf.outInfo[start:end])
@@ -116,7 +118,7 @@ func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 				}
 			} else {
 				// Lone tone mark - optionally insert dotted circle
-				if s.font.HasGlyph(0x25CC) {
+				if buf.Flags&BufferFlagDoNotInsertDottedCircle == 0 && s.font.HasGlyph(0x25CC) {
 					var chars [2]Codepoint
 					if !s.isZeroWidthChar(u) {
 						chars[0] = u
@@ -151,6 +153,11 @@ func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 						t = 0
 					}
 				}
+				if t != 0 {
+					buf.unsafeToBreak(buf.Idx, buf.Idx+3)
+				} else {
+					buf.unsafeToBreak(buf.Idx, buf.Idx+2)
+				}
 
 				// Try composition if all are in the combining ranges
 				if isCombiningL(l) && isCombiningV(v) && (t == 0 || isCombiningT(t)) {
@@ -178,7 +185,7 @@ func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 				} else {
 					end = start + 2
 				}
-				mergeOutClusters(buf, start, end)
+				buf.mergeOutGraphemeClusters(start, end)
 				continue
 			}
 		} else if isCombinedS(u) {
@@ -197,6 +204,7 @@ func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 					end = start + 1
 					continue
 				}
+				buf.unsafeToBreak(buf.Idx, buf.Idx+2) // Mark unsafe between LV and T.
 			}
 
 			// Check if decomposition is needed
@@ -232,8 +240,10 @@ func (s *Shaper) preprocessTextHangul(buf *Buffer) {
 							buf.outInfo[i].HangulFeature = hangulTJMO
 						}
 					}
-					mergeOutClusters(buf, start, end)
+					buf.mergeOutGraphemeClusters(start, end)
 					continue
+				} else if tindex == 0 && buf.Idx+1 < count && isT(buf.Info[buf.Idx+1].Codepoint) {
+					buf.unsafeToBreak(buf.Idx, buf.Idx+2) // Mark unsafe between LV and T.
 				}
 			}
 
@@ -315,7 +325,7 @@ func (s *Shaper) shapeHangul(buf *Buffer, features []Feature) {
 	s.setBaseAdvances(buf)
 
 	// Hangul uses ZeroWidthMarksNone
-	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksNone)
+	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksNone, true)
 
 	// Reverse buffer for RTL display
 	if buf.Direction == DirectionRTL {

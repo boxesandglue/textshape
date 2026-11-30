@@ -10,7 +10,6 @@ func init() {
 	// Initialize Arabic shaper functions
 	// HarfBuzz equivalent: _hb_ot_shaper_arabic in hb-ot-shaper-arabic.cc:752-768
 	ArabicShaper.CollectFeatures = collectFeaturesArabic
-	ArabicShaper.SetupMasks = setupMasksArabicShaper
 	ArabicShaper.ReorderMarks = reorderMarksArabic
 }
 
@@ -57,72 +56,6 @@ func collectFeaturesArabic(plan *ShapePlan) {
 	plan.Map.AddGPOSFeature(MakeTag('m', 'k', 'm', 'k'), MaskGlobal, true)
 }
 
-// setupMasksArabicShaper sets up masks for Arabic shaping.
-// HarfBuzz equivalent: setup_masks_arabic() in hb-ot-shaper-arabic.cc:462-490
-func setupMasksArabicShaper(plan *ShapePlan, buf *Buffer, font *Font) {
-	// Step 1: Initialize global mask on all glyphs
-	buf.ResetMasks(MaskGlobal)
-
-	// Step 2: Run Arabic joining analysis and set positional masks
-	// HarfBuzz: arabic_joining() then setup_masks_arabic_plan()
-	actions := arabicJoiningAnalysis(buf)
-
-	// Step 3: Set masks based on joining actions
-	// HarfBuzz: setup_masks_arabic_plan() in hb-ot-shaper-arabic.cc:396-420
-	for i, action := range actions {
-		mask := arabicActionToMask(action)
-		if mask != 0 {
-			buf.Info[i].Mask |= mask
-		}
-	}
-}
-
-// arabicJoiningAnalysis performs Arabic joining analysis on the buffer.
-// Returns the action for each glyph.
-// HarfBuzz equivalent: arabic_joining() in hb-ot-shaper-arabic.cc:279-354
-func arabicJoiningAnalysis(buf *Buffer) []ArabicAction {
-	if len(buf.Info) == 0 {
-		return nil
-	}
-
-	actions := make([]ArabicAction, len(buf.Info))
-
-	// Initialize state machine
-	// HarfBuzz: state starts at 0, prev_action at NONE
-	state := uint8(0)
-	prevAction := arabicActionNone
-
-	// Process each character
-	for i := 0; i < len(buf.Info); i++ {
-		thisType := getJoiningType(buf.Info[i].Codepoint, getGeneralCategory(buf.Info[i].Codepoint))
-
-		// Handle transparent characters (marks)
-		if thisType == joiningTypeT {
-			actions[i] = arabicActionNone
-			continue
-		}
-
-		// Get action from state machine
-		entry := arabicStateTable[state][joiningTypeColumn(thisType)]
-		actions[i] = entry.currAction
-
-		// Update previous character's action if needed
-		if prevAction != arabicActionNone && entry.prevAction != arabicActionNone {
-			for j := i - 1; j >= 0; j-- {
-				if actions[j] != arabicActionNone {
-					actions[j] = entry.prevAction
-					break
-				}
-			}
-		}
-
-		prevAction = entry.currAction
-		state = entry.nextState
-	}
-
-	return actions
-}
-
 // Arabic Modifier Combining Marks (MCM) list.
 // HarfBuzz equivalent: modifier_combining_marks[] in hb-ot-shaper-arabic.cc:658-674
 // Reference: https://www.unicode.org/reports/tr53/
@@ -167,13 +100,14 @@ func isArabicMCM(cp Codepoint) bool {
 //
 // Note: This version is kept for OTShaper interface compatibility.
 func reorderMarksArabic(plan *ShapePlan, buf *Buffer, start, end int) {
-	reorderMarksArabicSlice(buf.Info, start, end)
+	reorderMarksArabicSlice(buf, start, end)
 }
 
 // reorderMarksArabicSlice is the slice-based version of reorderMarksArabic.
 // Used during normalization when working with temporary slices.
 // HarfBuzz equivalent: reorder_marks_arabic() in hb-ot-shaper-arabic.cc:686-750
-func reorderMarksArabicSlice(info []GlyphInfo, start, end int) {
+func reorderMarksArabicSlice(buf *Buffer, start, end int) {
+	info := buf.Info
 	// Note: We process even single-element sequences because we need to
 	// set ModifiedCCC for Arabic MCMs regardless of reordering.
 	// HarfBuzz does NOT have an early return here.
@@ -210,7 +144,8 @@ func reorderMarksArabicSlice(info []GlyphInfo, start, end int) {
 
 		// Shift the MCMs to the beginning of the mark sequence
 		// HarfBuzz: memmove pattern in reorder_marks_arabic lines 723-726
-		mergeClustersSlice(info, start, j)
+		// HarfBuzz: buffer->merge_clusters (start, j)
+		buf.MergeClusters(start, j)
 
 		// Save MCMs
 		mcmCount := j - i
@@ -398,6 +333,8 @@ func applyStch(buf *Buffer, shaper *Shaper) {
 			if step == stepMEASURE {
 				extraGlyphsNeeded += nCopies * nRepeating
 			} else {
+				// HarfBuzz equivalent: hb-ot-shaper-arabic.cc:626
+				buf.unsafeToBreak(context, end)
 				xOffset := wRemaining / 2
 
 				for k := end; k > start; k-- {

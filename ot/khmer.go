@@ -213,7 +213,19 @@ func (s *Shaper) setupKhmerCategories(buf *Buffer) []KhmerCategory {
 // Returns true if any broken clusters were found.
 func (s *Shaper) findKhmerSyllables(buf *Buffer, categories []KhmerCategory) bool {
 	// Use Ragel-generated syllable finder (in khmer_machine.go)
-	return FindSyllablesKhmer(buf, categories)
+	hasBroken := FindSyllablesKhmer(buf, categories)
+	// HarfBuzz: setup_syllables_khmer(), hb-ot-shaper-khmer.cc:189-201
+	// foreach_syllable (buffer, start, end) buffer->unsafe_to_break (start, end);
+	// The Khmer port keeps the syllable in the low 16 mask bits.
+	for start, n := 0, len(buf.Info); start < n; {
+		end := start + 1
+		for end < n && buf.Info[end].Mask&0xFFFF == buf.Info[start].Mask&0xFFFF {
+			end++
+		}
+		buf.unsafeToBreak(start, end)
+		start = end
+	}
+	return hasBroken
 }
 
 // insertKhmerDottedCircles inserts dotted circle glyphs at the start of broken clusters.

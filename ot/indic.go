@@ -1478,96 +1478,22 @@ func (s *Shaper) finalReorderingSyllable(buf *Buffer, indicInfo []IndicInfo, sta
 		}
 	}
 
-	// Merge clusters in the syllable, respecting ZWNJ boundaries
-	s.mergeIndicClusters(buf, indicInfo, start, end)
-}
-
-// hasZWJ checks if a syllable contains a ZWJ (Zero Width Joiner).
-// Uses GlyphPropsZWJ flag which is preserved even after substitution
-// (when Codepoint might have changed to 0 or another value).
-func hasZWJ(buf *Buffer, start, end int) bool {
-	for i := start; i < end; i++ {
-		// Check GlyphPropsZWJ flag (preserved through substitution)
-		// instead of Codepoint which may have changed
-		if (buf.Info[i].GlyphProps & GlyphPropsZWJ) != 0 {
-			return true
+	// Apply 'init' to the Left Matra if it's a word start.
+	// HarfBuzz equivalent: hb-ot-shaper-indic.cc:1440-1454
+	if IndicPosition(buf.Info[start].IndicPosition) == IPosPreM {
+		previousCategory := GCSpaceSeparator
+		if start > 0 {
+			previousCategory = getGeneralCategory(buf.Info[start-1].Codepoint)
+		} else if len(buf.PreContext) > 0 {
+			previousCategory = getGeneralCategory(buf.PreContext[0])
 		}
-	}
-	return false
-}
 
-// mergeIndicClusters merges clusters in a syllable, respecting joiner boundaries.
-// HarfBuzz equivalent: cluster merging logic in hb-ot-shaper-indic.cc
-//
-// Rules based on HarfBuzz behavior:
-// - If syllable has NO joiners (ZWJ/ZWNJ): NO automatic cluster merging
-// - If syllable contains only ZWJ (no ZWNJ): merge entire syllable to minimum cluster
-// - If syllable contains ZWNJ: split at ZWNJ positions
-//   - Before ZWNJ: merge if there's a ZWJ, otherwise keep original
-//   - ZWNJ itself: keeps its own cluster
-//
-// HarfBuzz equivalent: cluster merging in hb-ot-shaper-indic.cc
-// ZWJ merges BACKWARDS to the segment start or previous joiner.
-// ZWNJ creates cluster boundaries.
-// Uses GlyphPropsZWNJ/GlyphPropsZWJ flags which are preserved even after substitution.
-func (s *Shaper) mergeIndicClusters(buf *Buffer, indicInfo []IndicInfo, start, end int) {
-	// Check for ZWNJ - only ZWNJ creates cluster boundaries
-	// Use GlyphPropsZWNJ flag instead of Codepoint (which may have changed)
-	hasZWNJ := false
-	for i := start; i < end; i++ {
-		if (buf.Info[i].GlyphProps & GlyphPropsZWNJ) != 0 {
-			hasZWNJ = true
-			break
+		// FLAG_RANGE (FORMAT, NON_SPACING_MARK)
+		if previousCategory < GCFormat || previousCategory > GCNonSpacingMark {
+			buf.Info[start].Mask |= indicPlan.maskArray[indicInit]
+		} else if start > 0 {
+			buf.unsafeToBreak(start-1, start+1)
 		}
-	}
-
-	if !hasZWNJ && !hasZWJ(buf, start, end) {
-		// No ZWJ/ZWNJ - no cluster merging needed
-		// HarfBuzz only merges clusters for specific operations (reordering, etc.),
-		// not automatically for all syllables
-		return
-	}
-
-	// If there's a ZWJ but no ZWNJ, merge the entire syllable
-	// (ZWJ requests joining and cluster merging)
-	if !hasZWNJ {
-		buf.MergeClusters(start, end)
-		return
-	}
-
-	// Process joiners: ZWJ merges backwards to segment start, ZWNJ creates boundaries
-	// A segment is defined as: characters between joiners (or syllable start/end)
-	// - ZWJ at end of segment: merge entire segment
-	// - ZWNJ at end of segment: no merge, creates boundary
-	//
-	// Example: TTA, VIRAMA, ZWJ, TTA, VIRAMA, ZWNJ
-	//          Segment 1: [TTA, VIRAMA, ZWJ] -> merge to cluster 0
-	//          Segment 2: [TTA, VIRAMA, ZWNJ] -> no merge, clusters 3, 4, 5
-	segStart := start
-	lastJoinerWasZWJ := false
-	for i := start; i < end; i++ {
-		// Use GlyphProps flags instead of Codepoint
-		isZWJ := (buf.Info[i].GlyphProps & GlyphPropsZWJ) != 0
-		isZWNJ := (buf.Info[i].GlyphProps & GlyphPropsZWNJ) != 0
-		if isZWJ {
-			// ZWJ merges backwards from segStart to ZWJ position (inclusive)
-			buf.MergeClusters(segStart, i+1)
-			// New segment starts after ZWJ
-			segStart = i + 1
-			lastJoinerWasZWJ = true
-		} else if isZWNJ {
-			// ZWNJ creates a boundary - no merge, new segment starts after it
-			segStart = i + 1
-			lastJoinerWasZWJ = false
-		}
-	}
-
-	// Handle remaining segment after last joiner
-	// If last joiner was ZWJ, merge remaining elements with ZWJ's cluster
-	if lastJoinerWasZWJ && segStart < end {
-		// Find the cluster of the ZWJ (which is at segStart-1)
-		// and merge the remaining elements with it
-		buf.MergeClusters(segStart-1, end)
 	}
 }
 
@@ -1932,6 +1858,11 @@ func (s *Shaper) shapeIndic(buf *Buffer, features []Feature) {
 	// HarfBuzz equivalent: hb_ot_map_glyphs_fast() in hb-ot-shape.cc
 	s.mapCodepointsToGlyphs(buf)
 
+	// Step 3.5: Glyph classes from GDEF, or synthesized from Unicode
+	// HarfBuzz equivalent: hb_ot_layout_substitute_start() and
+	// hb_synthesize_glyph_classes() before GSUB (hb-ot-shape.cc)
+	s.setGlyphClasses(buf)
+
 	// Step 4: Set up Indic properties
 	indicInfo := s.setupIndicProperties(buf, config)
 
@@ -1944,6 +1875,8 @@ func (s *Shaper) shapeIndic(buf *Buffer, features []Feature) {
 	for i := range buf.Info {
 		buf.Info[i].Syllable = indicInfo[i].Syllable
 	}
+	// HarfBuzz: setup_syllables_indic(), hb-ot-shaper-indic.cc:413-424
+	unsafeToBreakSyllables(buf)
 
 	// Step 5.5: Insert dotted circles for broken clusters
 	// HarfBuzz equivalent: hb_syllabic_insert_dotted_circles() in initial_reordering_indic()
@@ -2005,10 +1938,6 @@ func (s *Shaper) shapeIndic(buf *Buffer, features []Feature) {
 
 	// Step 8: Final reordering (after basic features, before other features)
 	s.finalReorderingIndic(buf, indicInfo, config, indicPlan)
-
-	// Step 8.5: Set init mask on first glyph of buffer (after reordering!)
-	// HarfBuzz: 'init' feature only applies to buffer-initial glyph
-	s.setIndicInitMask(buf, indicPlan)
 
 	// Step 9: Apply user-requested GSUB features (e.g., ss03, salt) BEFORE other features
 	// HarfBuzz: Lookups are sorted by index. User features like ss03 often have lower
@@ -2088,17 +2017,6 @@ func (s *Shaper) getIndicGPOSFeatures(features []Feature) []Feature {
 	}
 
 	return result
-}
-
-// setIndicInitMask sets the init feature mask on the first glyph of the buffer.
-// HarfBuzz: 'init' feature applies only to buffer-initial position.
-// Despite F_PER_SYLLABLE flag, init only applies to the very first glyph.
-func (s *Shaper) setIndicInitMask(buf *Buffer, indicPlan *IndicPlan) {
-	if len(buf.Info) == 0 {
-		return
-	}
-	// Only first glyph gets the init mask
-	buf.Info[0].Mask |= indicPlan.maskArray[indicInit]
 }
 
 // setupIndicMasksFromPositions sets up feature masks based on Indic positions.

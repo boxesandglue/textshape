@@ -22,6 +22,24 @@ go test -v ./harfbuzz-tests/...
 HB_TEST_FILE=simple.tests go test -v ./harfbuzz-tests/... -run TestSingleFile
 ```
 
+## Glyph flags
+
+`flags/` holds the glyph flag tests (textshape#4), run by
+`TestHarfBuzzFlagTests`: every line of `tests/*.tests` and the hand-written
+inputs in `flags/curated.in`, shaped by an `hb-shape` from HarfBuzz main with
+`--show-flags --unsafe-to-concat --safe-to-insert-tatweel --verify`.
+`cmd/gen-flag-tests` writes them; lines whose glyphs differ in HarfBuzz main
+stay out as a comment. Both suites also run every case a second time with
+`ot.BufferFlagVerify`, like `run-tests.py` passes `--verify`. Flag failures
+are counted apart from glyph failures (`knownFlagFailures`,
+`flagSuiteKnownFlagFailures`).
+
+```bash
+go test -run TestHarfBuzzFlagTests -v ./harfbuzz-tests/
+go run ./cmd/gen-flag-tests -hb-shape /path/to/main/hb-shape \
+    harfbuzz-tests/tests/*.tests harfbuzz-tests/flags/*.in
+```
+
 ## Current Status
 
 As of initial integration:

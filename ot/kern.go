@@ -5,7 +5,19 @@ import "encoding/binary"
 // Kern represents the TrueType 'kern' table.
 // This provides kerning as a fallback when GPOS is not available.
 type Kern struct {
-	subtables []kernSubtable
+	subtables []kernSubtableEntry
+}
+
+// kernSubtableEntry is one subtable with its coverage. pairs is nil for
+// formats textshape does not apply (format 1 state machines).
+// HarfBuzz equivalent: KernSubTable<KernOTSubTableHeader> and
+// KernSubTable<KernAATSubTableHeader> in hb-ot-kern-table.hh
+type kernSubtableEntry struct {
+	pairs       kernSubtable
+	format      uint8
+	horizontal  bool
+	crossStream bool
+	variation   bool
 }
 
 type kernSubtable interface {
@@ -25,7 +37,7 @@ func ParseKern(data []byte, numGlyphs int) (*Kern, error) {
 
 	version := binary.BigEndian.Uint16(data)
 
-	var subtables []kernSubtable
+	var subtables []kernSubtableEntry
 	var err error
 
 	switch version {
@@ -48,7 +60,7 @@ func ParseKern(data []byte, numGlyphs int) (*Kern, error) {
 
 // parseKernMicrosoft parses Microsoft kern table format.
 // Header: version (2), nTables (2)
-func parseKernMicrosoft(data []byte, numGlyphs int) ([]kernSubtable, error) {
+func parseKernMicrosoft(data []byte, numGlyphs int) ([]kernSubtableEntry, error) {
 	if len(data) < 4 {
 		return nil, ErrInvalidTable
 	}
@@ -56,42 +68,40 @@ func parseKernMicrosoft(data []byte, numGlyphs int) ([]kernSubtable, error) {
 	nTables := binary.BigEndian.Uint16(data[2:])
 	offset := 4
 
-	var subtables []kernSubtable
+	var subtables []kernSubtableEntry
 	for i := 0; i < int(nTables); i++ {
 		if offset+6 > len(data) {
 			break
 		}
 
-		// Subtable header: version (2), length (2), coverage (2)
+		// Subtable header: version (2), length (2), format (1), coverage (1)
+		// HarfBuzz: hb-ot-kern-table.hh:208-243 (KernOTSubTableHeader)
 		length := int(binary.BigEndian.Uint16(data[offset+2:]))
-		coverage := binary.BigEndian.Uint16(data[offset+4:])
-		format := coverage >> 8
+		format := data[offset+4]
+		coverage := data[offset+5]
 
-		// Only process horizontal kerning (bit 0 = 1 means horizontal)
-		// and non-cross-stream (bit 2 = 0)
-		isHorizontal := coverage&0x01 != 0
-		isCrossStream := coverage&0x04 != 0
-
-		if isHorizontal && !isCrossStream {
-			subtableData := data[offset:]
-			if length > len(subtableData) {
-				length = len(subtableData)
-			}
-
-			var st kernSubtable
-			var err error
-
-			switch format {
-			case 0:
-				st, err = parseKernFormat0(subtableData, 6)
-			case 2:
-				st, err = parseKernFormat2(subtableData, 6, numGlyphs)
-			}
-
-			if err == nil && st != nil {
-				subtables = append(subtables, st)
-			}
+		subtableData := data[offset:]
+		if length > len(subtableData) {
+			length = len(subtableData)
 		}
+
+		e := kernSubtableEntry{
+			format:      format,
+			horizontal:  coverage&0x01 != 0,
+			crossStream: coverage&0x04 != 0,
+		}
+		var st kernSubtable
+		var err error
+		switch format {
+		case 0:
+			st, err = parseKernFormat0(subtableData, 6)
+		case 2:
+			st, err = parseKernFormat2(subtableData, 6, numGlyphs)
+		}
+		if err == nil && st != nil {
+			e.pairs = st
+		}
+		subtables = append(subtables, e)
 
 		offset += length
 		if length == 0 {
@@ -103,7 +113,7 @@ func parseKernMicrosoft(data []byte, numGlyphs int) ([]kernSubtable, error) {
 }
 
 // parseKernApple parses Apple kern table format.
-func parseKernApple(data []byte, numGlyphs int) ([]kernSubtable, error) {
+func parseKernApple(data []byte, numGlyphs int) ([]kernSubtableEntry, error) {
 	if len(data) < 4 {
 		return nil, ErrInvalidTable
 	}
@@ -126,44 +136,45 @@ func parseKernApple(data []byte, numGlyphs int) ([]kernSubtable, error) {
 	}
 
 	offset := headerSize
-	var subtables []kernSubtable
+	var subtables []kernSubtableEntry
 
 	for i := uint32(0); i < nTables; i++ {
 		if offset+8 > len(data) {
 			break
 		}
 
-		// Apple subtable header: length (4), coverage (2), tupleIndex (2)
+		// Apple subtable header: length (4), coverage (1), format (1),
+		// tupleIndex (2)
+		// HarfBuzz: hb-ot-kern-table.hh:263-292 (KernAATSubTableHeader)
 		length := int(binary.BigEndian.Uint32(data[offset:]))
-		coverage := binary.BigEndian.Uint16(data[offset+4:])
-		format := coverage & 0xFF
+		coverage := data[offset+4]
+		format := data[offset+5]
 
-		// Check for vertical and cross-stream flags
-		isVertical := coverage&0x8000 != 0
-		isCrossStream := coverage&0x4000 != 0
-
-		if !isVertical && !isCrossStream {
-			subtableData := data[offset:]
-			if length > len(subtableData) {
-				length = len(subtableData)
-			}
-
-			var st kernSubtable
-			var err error
-
-			switch format {
-			case 0:
-				st, err = parseKernFormat0(subtableData, 8)
-			case 2:
-				st, err = parseKernFormat2(subtableData, 8, numGlyphs)
-			case 3:
-				st, err = parseKernFormat3(subtableData, 8, numGlyphs)
-			}
-
-			if err == nil && st != nil {
-				subtables = append(subtables, st)
-			}
+		subtableData := data[offset:]
+		if length > len(subtableData) {
+			length = len(subtableData)
 		}
+
+		e := kernSubtableEntry{
+			format:      format,
+			horizontal:  coverage&0x80 == 0,
+			crossStream: coverage&0x40 != 0,
+			variation:   coverage&0x20 != 0,
+		}
+		var st kernSubtable
+		var err error
+		switch format {
+		case 0:
+			st, err = parseKernFormat0(subtableData, 8)
+		case 2:
+			st, err = parseKernFormat2(subtableData, 8, numGlyphs)
+		case 3:
+			st, err = parseKernFormat3(subtableData, 8, numGlyphs)
+		}
+		if err == nil && st != nil {
+			e.pairs = st
+		}
+		subtables = append(subtables, e)
 
 		offset += length
 		if length == 0 {
@@ -391,15 +402,19 @@ func (k *kernFormat3) KernPair(left, right GlyphID) int16 {
 	return k.kernValues[valueIdx]
 }
 
-// KernPair returns the kerning value for a glyph pair.
-// It checks all subtables and returns the first non-zero value.
+// KernPair returns the horizontal kerning value for a glyph pair, the
+// sum over the horizontal subtables without cross-stream or variation.
+// HarfBuzz equivalent: hb-aat-layout-kerx-table.hh:1097-1112
+// (KerxTable::get_h_kerning)
 func (k *Kern) KernPair(left, right GlyphID) int16 {
+	var v int16
 	for _, st := range k.subtables {
-		if v := st.KernPair(left, right); v != 0 {
-			return v
+		if st.variation || st.crossStream || !st.horizontal || st.pairs == nil {
+			continue
 		}
+		v += st.pairs.KernPair(left, right)
 	}
-	return 0
+	return v
 }
 
 // HasKerning returns true if any kerning data is available.

@@ -686,6 +686,10 @@ func (a *AlternateSubst) Apply(ctx *OTApplyContext) int {
 	// If alt_index is MAX_VALUE, randomize if this is the rand feature.
 	// HarfBuzz: AlternateSet.hh lines 59-65
 	if altIndex == int(otMapMaxValue) && ctx.Random {
+		// Maybe we can do better than unsafe-to-break all; but since we
+		// are changing random state, it would be hard to track that.
+		// Good 'nough.
+		ctx.Buffer.unsafeToBreak(0, len(ctx.Buffer.Info))
 		altIndex = int(ctx.RandomNumber()%uint32(count)) + 1
 	}
 
@@ -1014,6 +1018,7 @@ func (cs *ContextSubst) Apply(ctx *OTApplyContext) int {
 }
 
 // applyFormat1 applies ContextSubstFormat1 (simple glyph context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:3852-3866 (ContextFormat1_4::apply)
 func (cs *ContextSubst) applyFormat1(ctx *OTApplyContext) int {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	coverageIndex := cs.coverage.GetCoverage(glyph)
@@ -1021,123 +1026,65 @@ func (cs *ContextSubst) applyFormat1(ctx *OTApplyContext) int {
 		return 0
 	}
 
-	if int(coverageIndex) >= len(cs.ruleSets) {
-		return 0
+	var rules []ContextRule
+	if int(coverageIndex) < len(cs.ruleSets) {
+		rules = cs.ruleSets[coverageIndex]
 	}
-
-	rules := cs.ruleSets[coverageIndex]
-	for _, rule := range rules {
-		if cs.matchRuleFormat1(ctx, &rule) {
-			cs.applyLookups(ctx, rule.LookupRecords, len(rule.Input)+1)
-			return 1
-		}
+	if cs.applyRuleSet(ctx, rules, matchGlyph) {
+		return 1
 	}
-
 	return 0
 }
 
-// matchRuleFormat1 checks if a ContextRule matches at the current position (Format 1).
-// Uses 3-way match logic (NextInputMatch) to correctly handle default ignorables.
-func (cs *ContextSubst) matchRuleFormat1(ctx *OTApplyContext, rule *ContextRule) bool {
-	matchPositions := make([]int, len(rule.Input)+1)
-	matchPositions[0] = ctx.Buffer.Idx
-
-	pos := ctx.Buffer.Idx
-	for i, g := range rule.Input {
-		expectedGlyph := g
-		pos = ctx.NextInputMatch(pos, func(info *GlyphInfo) bool {
-			return info.GlyphID == expectedGlyph
-		})
-		if pos == -1 {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-
-	ctx.MatchPositions = matchPositions
-	return true
-}
-
 // applyFormat2 applies ContextSubstFormat2 (class-based context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:4142-4165 (ContextFormat2_5::_apply)
 func (cs *ContextSubst) applyFormat2(ctx *OTApplyContext) int {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	if cs.coverage.GetCoverage(glyph) == NotCovered {
 		return 0
 	}
 
-	inputClass := cs.classDef.GetClass(glyph)
-	if inputClass < 0 || inputClass >= len(cs.ruleSets) {
-		return 0
+	var rules []ContextRule
+	if inputClass := cs.classDef.GetClass(glyph); inputClass >= 0 && inputClass < len(cs.ruleSets) {
+		rules = cs.ruleSets[inputClass]
 	}
-
-	rules := cs.ruleSets[inputClass]
-	for _, rule := range rules {
-		if cs.matchRuleFormat2(ctx, &rule) {
-			cs.applyLookups(ctx, rule.LookupRecords, len(rule.Input)+1)
-			return 1
-		}
+	if cs.applyRuleSet(ctx, rules, classMatchFunc(cs.classDef)) {
+		return 1
 	}
-
 	return 0
 }
 
-// matchRuleFormat2 checks if a ContextRule matches at the current position (Format 2).
-// Uses 3-way match logic (NextInputMatch) to correctly handle default ignorables.
-func (cs *ContextSubst) matchRuleFormat2(ctx *OTApplyContext, rule *ContextRule) bool {
-	matchPositions := make([]int, len(rule.Input)+1)
-	matchPositions[0] = ctx.Buffer.Idx
-
-	pos := ctx.Buffer.Idx
-	for i, classID := range rule.Input {
-		expectedClass := int(classID)
-		pos = ctx.NextInputMatch(pos, func(info *GlyphInfo) bool {
-			return cs.classDef.GetClass(info.GlyphID) == expectedClass
-		})
-		if pos == -1 {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-
-	ctx.MatchPositions = matchPositions
-	return true
+// applyRuleSet applies the first matching rule of a rule set.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:3354-3361 (Rule::apply)
+// called from RuleSet::apply
+func (cs *ContextSubst) applyRuleSet(ctx *OTApplyContext, rules []ContextRule, matchFunc skipMatchFunc) bool {
+	return ctx.ruleSetApply(len(rules),
+		func(i int) []uint16 { return rules[i].Input },
+		func(i int) bool {
+			return ctx.contextApplyLookup(rules[i].Input, matchFunc, func(count int) {
+				cs.applyLookups(ctx, rules[i].LookupRecords, count)
+			})
+		},
+		matchFunc)
 }
 
 // applyFormat3 applies ContextSubstFormat3 (coverage-based context).
-// HarfBuzz equivalent: ContextFormat3::apply() which calls context_apply_lookup() -> match_input()
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:4374-4391 (ContextFormat3::apply)
 func (cs *ContextSubst) applyFormat3(ctx *OTApplyContext) int {
 	inputLen := len(cs.inputCoverages)
 	if inputLen == 0 {
 		return 0
 	}
-
-	// Check first coverage (current glyph)
 	if cs.inputCoverages[0].GetCoverage(ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID) == NotCovered {
 		return 0
 	}
 
-	// Build match positions using skippy-iteration (like HarfBuzz match_input)
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-
-	// Match remaining input sequence by coverage using 3-way match logic
-	pos := ctx.Buffer.Idx
-	for i := 1; i < inputLen; i++ {
-		cov := cs.inputCoverages[i]
-		pos = ctx.NextInputMatch(pos, func(info *GlyphInfo) bool {
-			return cov.GetCoverage(info.GlyphID) != NotCovered
-		})
-		if pos < 0 {
-			return 0
-		}
-		matchPositions[i] = pos
+	if ctx.contextApplyLookup(coverageIndices(1, inputLen), coverageMatchFunc(cs.inputCoverages), func(count int) {
+		cs.applyLookups(ctx, cs.lookupRecords, count)
+	}) {
+		return 1
 	}
-
-	// Store match positions for use in applyLookups
-	ctx.MatchPositions = matchPositions
-
-	cs.applyLookups(ctx, cs.lookupRecords, inputLen)
-	return 1
+	return 0
 }
 
 // applyLookups applies lookup records to matched input positions.
@@ -1418,6 +1365,7 @@ func parseLigature(data []byte, offset int) (Ligature, error) {
 }
 
 // Apply applies the ligature substitution.
+// HarfBuzz equivalent: OT/Layout/GSUB/LigatureSubstFormat1.hh (apply)
 func (l *LigatureSubst) Apply(ctx *OTApplyContext) int {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	coverageIndex := l.coverage.GetCoverage(glyph)
@@ -1425,102 +1373,96 @@ func (l *LigatureSubst) Apply(ctx *OTApplyContext) int {
 		return 0
 	}
 
-	if int(coverageIndex) >= len(l.ligatureSets) {
-		return 0
+	var ligSet []Ligature
+	if int(coverageIndex) < len(l.ligatureSets) {
+		ligSet = l.ligatureSets[coverageIndex]
 	}
-
-	ligSet := l.ligatureSets[coverageIndex]
-
-	// Try each ligature in order of preference
-	for _, lig := range ligSet {
-		matchedPositions := l.matchLigature(ctx, &lig)
-		if matchedPositions != nil {
-			// Apply ligature - replace all matched positions with the ligature glyph
-			// The matchedPositions includes all positions that should be consumed
-			// (including default ignorables that were skipped during matching)
-			ctx.LigatePositions(lig.LigGlyph, matchedPositions)
-			return 1
-		}
+	if applyLigatureSet(ctx, ligSet) {
+		return 1
 	}
-
 	return 0
 }
 
-// matchLigature checks if the ligature matches at the current position.
-// Returns the positions of the matched glyphs (components only), or nil if no match.
-// HarfBuzz equivalent: match_input() in hb-ot-layout-gsubgpos.hh with skippy_iter.next()
-//
-// Uses HarfBuzz's 3-way skip/match logic:
-//
-//	SKIP_YES → always skip
-//	SKIP_NO  + glyph matches → use it
-//	SKIP_NO  + no match      → fail
-//	SKIP_MAYBE + glyph matches → use it
-//	SKIP_MAYBE + no match      → skip (continue searching)
-func (l *LigatureSubst) matchLigature(ctx *OTApplyContext, lig *Ligature) []int {
-	positions := make([]int, 0, len(lig.Components)+1)
-	positions = append(positions, ctx.Buffer.Idx)
-
-	var startSyllable uint8
-	if ctx.PerSyllable {
-		startSyllable = ctx.Buffer.Info[ctx.Buffer.Idx].Syllable
+// applyLigatureSet tries the ligatures of a set in order of preference.
+// HarfBuzz equivalent: OT/Layout/GSUB/LigatureSet.hh:93-166
+// (LigatureSet::apply, without the seconds digest)
+func applyLigatureSet(ctx *OTApplyContext, ligSet []Ligature) bool {
+	numLigs := len(ligSet)
+	slow := func() bool {
+		for i := range ligSet {
+			if applyLigature(ctx, &ligSet[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if numLigs <= 1 {
+		return slow()
 	}
 
-	pos := ctx.Buffer.Idx + 1
-	for _, comp := range lig.Components {
-		found := false
-		for pos < len(ctx.Buffer.Info) {
-			skip := ctx.MaySkip(pos, false)
-			if skip == SkipYes {
-				pos++
-				continue
-			}
-
-			// Per-syllable check
-			if ctx.PerSyllable && startSyllable != 0 && ctx.Buffer.Info[pos].Syllable != startSyllable {
-				if skip == SkipMaybe {
-					pos++
-					continue
-				}
-				return nil
-			}
-
-			// Check mask (MayMatch)
-			match := ctx.MayMatch(pos, false)
-			if match == MatchNo {
-				if skip == SkipMaybe {
-					pos++
-					continue
-				}
-				return nil
-			}
-
-			// Check actual glyph
-			if ctx.Buffer.Info[pos].GlyphID == comp {
-				found = true
-				break
-			}
-
-			// Glyph doesn't match — skip only if SKIP_MAYBE
-			// HarfBuzz: skippy_iter.next() skips SKIP_MAYBE when match fails
-			if skip == SkipMaybe {
-				pos++
-				continue
-			}
-
-			// SKIP_NO + no match → fail
-			return nil
-		}
-
-		if !found {
-			return nil
-		}
-
-		positions = append(positions, pos)
-		pos++
+	// This version is optimized for speed by matching the second
+	// component of the ligature here, instead of calling into the
+	// ligation code.
+	buf := ctx.Buffer
+	skippyIter := ctx.iterContext()
+	skippyIter.reset(buf.Idx)
+	skippyIter.setMatchFunc(matchAlways)
+	var unsafeTo int
+	if !skippyIter.next(&unsafeTo, 0) {
+		return slow()
+	}
+	second := buf.Info[skippyIter.idx].GlyphID
+	unsafeTo = skippyIter.idx + 1
+	if ctx.maySkipInfo(&buf.Info[skippyIter.idx], true, skippyIter.lookupProps) != SkipNo {
+		// Can't use the fast path if eg. the next char is a
+		// default-ignorable or other skippable.
+		return slow()
 	}
 
-	return positions
+	unsafeToConcat := false
+	for i := range ligSet {
+		lig := &ligSet[i]
+		if len(lig.Components) == 0 || lig.Components[0] == second {
+			if applyLigature(ctx, lig) {
+				if unsafeToConcat {
+					buf.unsafeToConcat(buf.Idx, unsafeTo)
+				}
+				return true
+			}
+		} else {
+			unsafeToConcat = true
+		}
+	}
+	if unsafeToConcat {
+		buf.unsafeToConcat(buf.Idx, unsafeTo)
+	}
+	return false
+}
+
+// applyLigature matches and applies one ligature.
+// HarfBuzz equivalent: OT/Layout/GSUB/Ligature.hh:105-183 (Ligature::apply)
+func applyLigature(ctx *OTApplyContext, lig *Ligature) bool {
+	count := len(lig.Components) + 1
+
+	// Special-case to make it in-place and not consider this as a
+	// "ligated" substitution.
+	if count == 1 {
+		ctx.ReplaceGlyph(lig.LigGlyph)
+		return true
+	}
+
+	if count > hbMaxContextLength {
+		return false
+	}
+	matchEnd := 0
+	totalComponentCount := 0
+	if !ctx.matchInput(count, lig.Components, matchGlyph, &matchEnd, &totalComponentCount) {
+		ctx.Buffer.unsafeToConcat(ctx.Buffer.Idx, matchEnd)
+		return false
+	}
+
+	ctx.ligateInput(count, matchEnd, lig.LigGlyph, totalComponentCount)
+	return true
 }
 
 // --- GSUBContext ---
@@ -1962,8 +1904,22 @@ func (sl *ScriptList) GetScript(scriptTag Tag) *LangSys {
 //	const OT::LangSys &l = g.get_script (script_index).get_lang_sys (language_index);
 //
 // If languageTag is 0 or the language is not found, returns the default LangSys.
-// Returns nil if the script is not found.
+// Without the script it falls back to DFLT, dflt and latn, with the same
+// language. Returns nil if none of them is found.
 func (sl *ScriptList) GetLangSys(scriptTag Tag, languageTag Tag) *LangSys {
+	scriptOff, ok := sl.selectScript(scriptTag)
+	if !ok {
+		return nil
+	}
+	return sl.parseScriptWithLanguage(scriptOff, languageTag)
+}
+
+// selectScript returns the offset of the Script table used for scriptTag:
+// the new Indic tags (dev2, bng2, ...), the OpenType tag, the ISO tag,
+// then DFLT, dflt (typo in old MS docs) and latn.
+// HarfBuzz equivalent: hb_ot_layout_table_select_script() in hb-ot-layout.cc
+// with the tags of hb_ot_tags_from_script_and_language()
+func (sl *ScriptList) selectScript(scriptTag Tag) (int, bool) {
 	// Convert scriptTag to OpenType format (lowercase first char)
 	// HarfBuzz: hb_ot_old_tag_from_script() in hb-ot-tag.cc:58-59 does:
 	//   return ((hb_tag_t) script) | 0x20000000u;
@@ -1971,29 +1927,22 @@ func (sl *ScriptList) GetLangSys(scriptTag Tag, languageTag Tag) *LangSys {
 	otScriptTag := scriptTag | 0x20000000 // Force first char lowercase
 
 	// HarfBuzz prefers the new script tags (dev2, bng2, knd3, etc.) over the old ones (deva, beng, knda, etc.)
-	// These are the "new" OpenType script tags for Indic scripts used with USE (Universal Shaping Engine)
-	// HarfBuzz: hb_ot_tags_from_script_and_language() in hb-ot-tag.cc
 	newScriptTags := getNewScriptTags(otScriptTag)
 
-	// Try new script tags first, but only for Indic scripts where this matters.
-	// For other scripts, prefer the original tag to avoid regressions.
-	// HarfBuzz: hb_ot_layout_table_select_script() in hb-ot-layout.cc:572-580
-	tagsToTry := make([]Tag, 0, len(newScriptTags)+2)
+	tagsToTry := make([]Tag, 0, len(newScriptTags)+5)
 	tagsToTry = append(tagsToTry, newScriptTags...)
-	tagsToTry = append(tagsToTry, otScriptTag, scriptTag)
+	tagsToTry = append(tagsToTry, otScriptTag, scriptTag,
+		MakeTag('D', 'F', 'L', 'T'), MakeTag('d', 'f', 'l', 't'), MakeTag('l', 'a', 't', 'n'))
 
-	// Find the script
 	for _, tryTag := range tagsToTry {
 		for i := 0; i < sl.count; i++ {
 			recOff := sl.offset + 2 + i*6
-			tag := Tag(binary.BigEndian.Uint32(sl.data[recOff:]))
-			if tag == tryTag {
-				scriptOff := sl.offset + int(binary.BigEndian.Uint16(sl.data[recOff+4:]))
-				return sl.parseScriptWithLanguage(scriptOff, languageTag)
+			if Tag(binary.BigEndian.Uint32(sl.data[recOff:])) == tryTag {
+				return sl.offset + int(binary.BigEndian.Uint16(sl.data[recOff+4:])), true
 			}
 		}
 	}
-	return nil
+	return 0, false
 }
 
 // FindChosenScriptTag returns the actual script tag found in the font.
@@ -2064,44 +2013,25 @@ func (sl *ScriptList) FindBestLanguage(scriptTag Tag, languageTags []Tag) Tag {
 		return 0
 	}
 
-	// Convert scriptTag to OpenType format (lowercase first char)
-	otScriptTag := scriptTag | 0x20000000
-	newScriptTags := getNewScriptTags(otScriptTag)
-
-	tagsToTry := make([]Tag, 0, len(newScriptTags)+2)
-	tagsToTry = append(tagsToTry, newScriptTags...)
-	tagsToTry = append(tagsToTry, otScriptTag, scriptTag)
-
-	// Find the script record
-	for _, tryTag := range tagsToTry {
-		for i := 0; i < sl.count; i++ {
-			recOff := sl.offset + 2 + i*6
-			tag := Tag(binary.BigEndian.Uint32(sl.data[recOff:]))
-			if tag == tryTag {
-				scriptOff := sl.offset + int(binary.BigEndian.Uint16(sl.data[recOff+4:]))
-				// Now check which language tag exists in this script
-				if scriptOff+4 > len(sl.data) {
-					continue
-				}
-				langSysCount := int(binary.BigEndian.Uint16(sl.data[scriptOff+2:]))
-				for _, langTag := range languageTags {
-					for j := 0; j < langSysCount; j++ {
-						lrOff := scriptOff + 4 + j*6
-						if lrOff+6 > len(sl.data) {
-							break
-						}
-						lt := Tag(binary.BigEndian.Uint32(sl.data[lrOff:]))
-						if lt == langTag {
-							return langTag
-						}
-					}
-				}
-				// No language candidate found in this script, return first candidate
-				// (will fall back to default LangSys in GetLangSys)
-				return languageTags[0]
+	scriptOff, ok := sl.selectScript(scriptTag)
+	if !ok || scriptOff+4 > len(sl.data) {
+		return languageTags[0]
+	}
+	// Check which language tag exists in this script
+	langSysCount := int(binary.BigEndian.Uint16(sl.data[scriptOff+2:]))
+	for _, langTag := range languageTags {
+		for j := 0; j < langSysCount; j++ {
+			lrOff := scriptOff + 4 + j*6
+			if lrOff+6 > len(sl.data) {
+				break
+			}
+			if Tag(binary.BigEndian.Uint32(sl.data[lrOff:])) == langTag {
+				return langTag
 			}
 		}
 	}
+	// No language candidate found in this script, return first candidate
+	// (will fall back to default LangSys in GetLangSys)
 	return languageTags[0]
 }
 
@@ -2118,7 +2048,7 @@ func (sl *ScriptList) parseScriptWithLanguage(off int, languageTag Tag) *LangSys
 	// If no specific language requested, or no language systems available, use default
 	if languageTag == 0 || langSysCount == 0 {
 		if defaultLangSysOff == 0 {
-			return nil
+			return emptyLangSys()
 		}
 		return sl.parseLangSys(off + defaultLangSysOff)
 	}
@@ -2138,9 +2068,18 @@ func (sl *ScriptList) parseScriptWithLanguage(off int, languageTag Tag) *LangSys
 
 	// Language not found, fall back to default
 	if defaultLangSysOff == 0 {
-		return nil
+		return emptyLangSys()
 	}
 	return sl.parseLangSys(off + defaultLangSysOff)
+}
+
+// emptyLangSys is the LangSys of a script without a default LangSys: the
+// script stays chosen, with no features. FeatureIndices is empty but not
+// nil, nil makes CompileMap search the whole FeatureList.
+// HarfBuzz equivalent: Script::get_lang_sys() returning Null (LangSys)
+// for a null defaultLangSys offset (hb-ot-layout-common.hh)
+func emptyLangSys() *LangSys {
+	return &LangSys{FeatureIndices: []uint16{}, RequiredFeature: -1}
 }
 
 // GetDefaultScript returns the default LangSys using HarfBuzz fallback order.
@@ -2178,8 +2117,8 @@ func (sl *ScriptList) parseScript(off int) *LangSys {
 	// langSysCount := int(binary.BigEndian.Uint16(sl.data[off+2:]))
 
 	if defaultLangSysOff == 0 {
-		// No default LangSys - unusual but possible
-		return nil
+		// No default LangSys: the script has no features.
+		return emptyLangSys()
 	}
 
 	return sl.parseLangSys(off + defaultLangSysOff)
@@ -2706,9 +2645,39 @@ func (g *GSUB) ApplyFeatureToBufferLangSysOnly(tag Tag, buf *Buffer, gdef *GDEF,
 // variationsIndex should be obtained from FindVariationsIndex() or VariationsNotFoundIndex if not applicable.
 // HarfBuzz: hb_ot_layout_substitute_lookup() with feature_substitutes_map
 func (g *GSUB) ApplyFeatureToBufferWithMaskAndVariations(tag Tag, buf *Buffer, gdef *GDEF, featureMask uint32, font *Font, variationsIndex uint32) {
+	lookups := g.featureLookupsForBuffer(tag, buf, variationsIndex)
+	if lookups == nil {
+		return
+	}
+
+	// Sort lookups by index (they should be applied in order)
+	sorted := make([]int, len(lookups))
+	for i, l := range lookups {
+		sorted[i] = int(l)
+	}
+	sort.Ints(sorted)
+
+	isRandom := tag == MakeTag('r', 'a', 'n', 'd')
+	for _, lookupIdx := range sorted {
+		// Use applyLookupWithMap to propagate feature flags (Random, etc.) to OTApplyContext.
+		lm := &LookupMap{
+			Index:      uint16(lookupIdx),
+			Mask:       featureMask,
+			FeatureTag: tag,
+			AutoZWNJ:   true,
+			AutoZWJ:    true,
+			Random:     isRandom,
+		}
+		g.applyLookupWithMap(lookupIdx, buf, font, gdef, lm)
+	}
+}
+
+// featureLookupsForBuffer returns the lookups of a feature for the script
+// and language of the buffer, or nil when the font lacks the feature.
+func (g *GSUB) featureLookupsForBuffer(tag Tag, buf *Buffer, variationsIndex uint32) []uint16 {
 	featureList, err := g.ParseFeatureList()
 	if err != nil {
-		return
+		return nil
 	}
 
 	// Get script/language-specific feature indices
@@ -2737,31 +2706,7 @@ func (g *GSUB) ApplyFeatureToBufferWithMaskAndVariations(tag Tag, buf *Buffer, g
 	if lookups == nil {
 		lookups = featureList.FindFeatureWithVariations(tag, g.featureVariations, variationsIndex)
 	}
-
-	if lookups == nil {
-		return
-	}
-
-	// Sort lookups by index (they should be applied in order)
-	sorted := make([]int, len(lookups))
-	for i, l := range lookups {
-		sorted[i] = int(l)
-	}
-	sort.Ints(sorted)
-
-	isRandom := tag == MakeTag('r', 'a', 'n', 'd')
-	for _, lookupIdx := range sorted {
-		// Use applyLookupWithMap to propagate feature flags (Random, etc.) to OTApplyContext.
-		lm := &LookupMap{
-			Index:      uint16(lookupIdx),
-			Mask:       featureMask,
-			FeatureTag: tag,
-			AutoZWNJ:   true,
-			AutoZWJ:    true,
-			Random:     isRandom,
-		}
-		g.applyLookupWithMap(lookupIdx, buf, font, gdef, lm)
-	}
+	return lookups
 }
 
 // ApplyFeatureToBufferWithOpts applies all lookups for a feature directly to a Buffer
@@ -3576,6 +3521,7 @@ func (ccs *ChainContextSubst) wouldApplyFormat3(glyphs []GlyphID, zeroContext bo
 }
 
 // applyFormat1 applies ChainContextSubstFormat1 (simple glyph context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:5537-5553 (ChainContextFormat1_4::apply)
 func (ccs *ChainContextSubst) applyFormat1(ctx *OTApplyContext) int {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	coverageIndex := ccs.coverage.GetCoverage(glyph)
@@ -3583,322 +3529,78 @@ func (ccs *ChainContextSubst) applyFormat1(ctx *OTApplyContext) int {
 		return 0
 	}
 
-	if int(coverageIndex) >= len(ccs.chainRuleSets) {
-		return 0
+	var rules []ChainRule
+	if int(coverageIndex) < len(ccs.chainRuleSets) {
+		rules = ccs.chainRuleSets[coverageIndex]
 	}
-
-	rules := ccs.chainRuleSets[coverageIndex]
-	for _, rule := range rules {
-		if ccs.matchRuleFormat1(ctx, &rule) {
-			ccs.applyLookups(ctx, rule.LookupRecords, len(rule.Input)+1)
-			return 1
-		}
+	if ccs.applyChainRuleSet(ctx, rules, [3]skipMatchFunc{matchGlyph, matchGlyph, matchGlyph}) {
+		return 1
 	}
-
 	return 0
 }
 
-// matchRuleFormat1 checks if a ChainRule matches at the current position (Format 1).
-func (ccs *ChainContextSubst) matchRuleFormat1(ctx *OTApplyContext, rule *ChainRule) bool {
-	// Check if enough glyphs for input sequence
-	inputLen := len(rule.Input) + 1 // +1 for first glyph (covered by coverage)
-	if ctx.Buffer.Idx+inputLen > len(ctx.Buffer.Info) {
-		return false
-	}
-
-	// Per-syllable constraint: all matched glyphs must be in the same syllable
-	// as the current glyph. HarfBuzz: matcher_t::may_match() returns MATCH_NO when
-	// per_syllable && syllable && syllable != info.syllable()
-	// The syllable is set from c->buffer->cur().syllable() in reset().
-	refSyllable := ctx.MatchSyllable
-
-	// Match input sequence (starting from second glyph)
-	for i, g := range rule.Input {
-		info := &ctx.Buffer.Info[ctx.Buffer.Idx+1+i]
-		if info.GlyphID != g {
-			return false
-		}
-		if ctx.PerSyllable && refSyllable != 0 && info.Syllable != refSyllable {
-			return false
-		}
-	}
-
-	// Check lookahead
-	// HarfBuzz: match_lookahead() calls reset(start_index-1) which sets
-	// matcher.syllable = c->buffer->cur().syllable() (= current glyph's syllable)
-	lookaheadStart := ctx.Buffer.Idx + inputLen
-	if lookaheadStart+len(rule.Lookahead) > len(ctx.Buffer.Info) {
-		return false
-	}
-	for i, g := range rule.Lookahead {
-		info := &ctx.Buffer.Info[lookaheadStart+i]
-		if info.GlyphID != g {
-			return false
-		}
-		if ctx.PerSyllable && refSyllable != 0 && info.Syllable != refSyllable {
-			return false
-		}
-	}
-
-	// Check backtrack (in reverse order)
-	// HarfBuzz: backtrack matching uses out_info (output buffer) when have_output is true.
-	// This is critical because earlier substitutions change the backtrack context.
-	// HarfBuzz: match_backtrack() calls reset_back() which also sets
-	// matcher.syllable = c->buffer->cur().syllable()
-	backtrackLen := ctx.Buffer.BacktrackLen()
-	if backtrackLen < len(rule.Backtrack) {
-		return false
-	}
-	for i, g := range rule.Backtrack {
-		// Backtrack[0] is immediately before current position
-		info := ctx.Buffer.BacktrackInfo(backtrackLen - 1 - i)
-		if info == nil || info.GlyphID != g {
-			return false
-		}
-		if ctx.PerSyllable && refSyllable != 0 && info.Syllable != refSyllable {
-			return false
-		}
-	}
-
-	// Store match positions for use in applyLookups
-	// Format 1 uses consecutive positions (no skippy-iteration)
-	ctx.MatchPositions = make([]int, inputLen)
-	for i := 0; i < inputLen; i++ {
-		ctx.MatchPositions[i] = ctx.Buffer.Idx + i
-	}
-
-	return true
-}
-
 // applyFormat2 applies ChainContextSubstFormat2 (class-based context).
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:5872-5900 (ChainContextFormat2_5::_apply)
 func (ccs *ChainContextSubst) applyFormat2(ctx *OTApplyContext) int {
 	glyph := ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID
 	if ccs.coverage.GetCoverage(glyph) == NotCovered {
 		return 0
 	}
 
-	// Get class of current glyph
-	inputClass := ccs.inputClassDef.GetClass(glyph)
-	if inputClass < 0 || inputClass >= len(ccs.chainRuleSets) {
-		return 0
+	var rules []ChainRule
+	if inputClass := ccs.inputClassDef.GetClass(glyph); inputClass >= 0 && inputClass < len(ccs.chainRuleSets) {
+		rules = ccs.chainRuleSets[inputClass]
 	}
-
-	rules := ccs.chainRuleSets[inputClass]
-	for _, rule := range rules {
-		if ccs.matchRuleFormat2(ctx, &rule) {
-			ccs.applyLookups(ctx, rule.LookupRecords, len(rule.Input)+1)
-			return 1
-		}
+	if ccs.applyChainRuleSet(ctx, rules, [3]skipMatchFunc{
+		classMatchFunc(ccs.backtrackClassDef),
+		classMatchFunc(ccs.inputClassDef),
+		classMatchFunc(ccs.lookaheadClassDef),
+	}) {
+		return 1
 	}
-
 	return 0
 }
 
-// matchRuleFormat2 checks if a ChainRule matches at the current position (Format 2).
-// In Format 2, rule values are class IDs, not glyph IDs.
-// Uses 3-way match logic (NextInputMatch) to correctly handle default ignorables.
-func (ccs *ChainContextSubst) matchRuleFormat2(ctx *OTApplyContext, rule *ChainRule) bool {
-	inputLen := len(rule.Input) + 1
-
-	// Build array of match positions using 3-way match logic
-	// MatchPositions[0] = ctx.Buffer.Idx (current position)
-	// MatchPositions[1..] = positions of subsequent input glyphs (skipping ignorables)
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-
-	// Match input sequence by class using 3-way match logic
-	pos := ctx.Buffer.Idx
-	for i, classID := range rule.Input {
-		expectedClass := int(classID)
-		pos = ctx.NextInputMatch(pos, func(info *GlyphInfo) bool {
-			return ccs.inputClassDef.GetClass(info.GlyphID) == expectedClass
-		})
-		if pos < 0 {
-			return false
-		}
-		matchPositions[i+1] = pos
-	}
-
-	// Check lookahead by class (continue from last input position)
-	// HarfBuzz: uses iter_context (context_match=true) with 3-way match logic.
-	// SKIP_MAYBE glyphs (like ZWJ) that don't match the expected class are skipped,
-	// while SKIP_NO glyphs that don't match cause the rule to fail.
-	lookaheadPos := pos
-	for _, classID := range rule.Lookahead {
-		expectedClass := int(classID)
-		lookaheadPos = ctx.NextContextMatch(lookaheadPos, func(info *GlyphInfo) bool {
-			return ccs.lookaheadClassDef.GetClass(info.GlyphID) == expectedClass
-		})
-		if lookaheadPos < 0 {
-			return false
-		}
-	}
-
-	// Check backtrack by class (in reverse order, starting before current position)
-	// HarfBuzz: uses iter_context (context_match=true) with 3-way match logic.
-	backtrackPos := ctx.Buffer.Idx
-	for _, classID := range rule.Backtrack {
-		expectedClass := int(classID)
-		backtrackPos = ctx.PrevContextMatch(backtrackPos, func(info *GlyphInfo) bool {
-			return ccs.backtrackClassDef.GetClass(info.GlyphID) == expectedClass
-		})
-		if backtrackPos < 0 {
-			return false
-		}
-	}
-
-	// Store match positions for use in applyLookups
-	ctx.MatchPositions = matchPositions
-	return true
+// applyChainRuleSet applies the first matching rule of a chain rule set.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:4956-4968 (ChainRule::apply)
+// called from ChainRuleSet::apply
+func (ccs *ChainContextSubst) applyChainRuleSet(ctx *OTApplyContext, rules []ChainRule, matchFuncs [3]skipMatchFunc) bool {
+	return ctx.chainRuleSetApply(len(rules),
+		func(i int) []uint16 { return rules[i].Input },
+		func(i int) []uint16 { return rules[i].Lookahead },
+		func(i int) bool {
+			r := &rules[i]
+			return ctx.chainContextApplyLookup(r.Backtrack, r.Input, r.Lookahead, matchFuncs, func(count int) {
+				ccs.applyLookups(ctx, r.LookupRecords, count)
+			})
+		},
+		matchFuncs[1], matchFuncs[2])
 }
 
 // applyFormat3 applies ChainContextSubstFormat3 (coverage-based context).
-// HarfBuzz equivalent: ChainContextFormat3::apply() in hb-ot-layout-gsubgpos.hh:4218-4237
-// which calls chain_context_apply_lookup() -> match_input() for skippy-iteration.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:6228-6252 (ChainContextFormat3::apply)
 func (ccs *ChainContextSubst) applyFormat3(ctx *OTApplyContext) int {
 	inputLen := len(ccs.inputCoverages)
 	if inputLen == 0 {
 		return 0
 	}
-
-	// Check first coverage (current glyph)
 	if ccs.inputCoverages[0].GetCoverage(ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID) == NotCovered {
 		return 0
 	}
 
-	// Build match positions using 3-way match logic (like HarfBuzz match_input)
-	matchPositions := make([]int, inputLen)
-	matchPositions[0] = ctx.Buffer.Idx
-
-	// Match remaining input sequence by coverage using 3-way match logic
-	pos := ctx.Buffer.Idx
-	for i := 1; i < inputLen; i++ {
-		cov := ccs.inputCoverages[i]
-		pos = ctx.NextInputMatch(pos, func(info *GlyphInfo) bool {
-			return cov.GetCoverage(info.GlyphID) != NotCovered
-		})
-		if pos < 0 {
-			return 0
-		}
-		matchPositions[i] = pos
+	if ctx.chainContextApplyLookup(
+		coverageIndices(0, len(ccs.backtrackCoverages)),
+		coverageIndices(1, inputLen),
+		coverageIndices(0, len(ccs.lookaheadCoverages)),
+		[3]skipMatchFunc{
+			coverageMatchFunc(ccs.backtrackCoverages),
+			coverageMatchFunc(ccs.inputCoverages),
+			coverageMatchFunc(ccs.lookaheadCoverages),
+		},
+		func(count int) { ccs.applyLookups(ctx, ccs.lookupRecords, count) }) {
+		return 1
 	}
-
-	// Check lookahead by coverage (continue from last input position)
-	// HarfBuzz: uses iter_context (context_match=true) with coverage matching
-	// HarfBuzz: hb-ot-layout-gsubgpos.hh:1603-1635 (match_lookahead)
-	//
-	// HarfBuzz logic in skipping_iterator_t::next():
-	// 1. may_skip == SKIP_YES -> continue (definitely skip)
-	// 2. may_match != MATCH_NO -> return true (this glyph is potential match)
-	// 3. may_skip == SKIP_MAYBE -> continue (skip if no match)
-	// 4. else -> fail (glyph doesn't match and can't be skipped)
-	//
-	// Then match_func checks coverage. If not in coverage -> fail.
-	//
-	// SPECIAL CASE: In HarfBuzz, CGJ (U+034F) is marked as "continuation" and has
-	// mask=0 set in the Arabic shaper, causing may_match to return MATCH_NO.
-	// This allows CGJ to be skipped (with SKIP_MAYBE) during context matching.
-	// We handle this by checking if the glyph is a "transparent" default ignorable
-	// before checking may_match.
-	bufLen := len(ctx.Buffer.Info)
-	lookaheadPos := pos
-	for _, cov := range ccs.lookaheadCoverages {
-		found := false
-		for lookaheadPos < bufLen-1 {
-			lookaheadPos++
-			skip := ctx.MaySkip(lookaheadPos, true) // context_match=true
-			if skip == SkipYes {
-				continue // Definitely skip
-			}
-
-			// Per-syllable check: reject cross-syllable matches
-			// HarfBuzz: may_match() checks per_syllable before match_func
-			match := ctx.MayMatch(lookaheadPos, true)
-			if match == MatchNo {
-				if skip == SkipNo {
-					return 0 // Can't skip and doesn't match syllable
-				}
-				continue // Skip this glyph (SkipMaybe)
-			}
-
-			glyph := ctx.Buffer.Info[lookaheadPos].GlyphID
-			// Check if glyph is in coverage
-			if cov.GetCoverage(glyph) != NotCovered {
-				found = true
-				break // Found matching glyph in coverage
-			}
-			// Not in coverage - can we skip it?
-			if skip == SkipMaybe {
-				continue // Skip default ignorables (like CGJ) if not in coverage
-			}
-			// Not in coverage and can't skip -> fail
-			return 0
-		}
-		if !found {
-			return 0
-		}
-	}
-
-	// Check backtrack by coverage (in reverse order, starting before current position)
-	// HarfBuzz: uses iter_context (context_match=true) with coverage matching
-	// HarfBuzz: hb-ot-layout-gsubgpos.hh:1569-1601 (match_backtrack)
-	//
-	// IMPORTANT: HarfBuzz uses out_info (output buffer) for backtrack matching!
-	// HarfBuzz: backtrack_len() returns out_len when have_output is true
-	// HarfBuzz: prev() iterates over out_info, not info
-	//
-	// When have_output is true:
-	// - out_info[0:out_len] contains already-processed glyphs
-	// - info[idx:] contains not-yet-processed glyphs
-	// Backtrack matching should use out_info, not info!
-	backtrackPos := ctx.Buffer.BacktrackLen()
-	for _, cov := range ccs.backtrackCoverages {
-		found := false
-		for backtrackPos > 0 {
-			backtrackPos--
-			// Get glyph info from the correct buffer (output for backtrack)
-			info := ctx.Buffer.BacktrackInfo(backtrackPos)
-			if info == nil {
-				return 0
-			}
-			skip := ctx.MaySkipInfo(info, true) // context_match=true
-			if skip == SkipYes {
-				continue // Definitely skip (e.g., ignored by LookupFlag)
-			}
-
-			// Per-syllable check: reject cross-syllable matches
-			// HarfBuzz: may_match() checks per_syllable before match_func
-			match := ctx.MayMatchInfo(info, true)
-			if match == MatchNo {
-				if skip == SkipNo {
-					return 0 // Can't skip and doesn't match syllable
-				}
-				continue // Skip this glyph (SkipMaybe)
-			}
-
-			// Check if glyph is in coverage
-			if cov.GetCoverage(info.GlyphID) != NotCovered {
-				found = true
-				break // Found matching glyph in coverage
-			}
-			// Not in coverage - can we skip it?
-			if skip == SkipMaybe {
-				continue // Skip default ignorables (like CGJ) if not in coverage
-			}
-			// Not in coverage and can't skip -> fail
-			return 0
-		}
-		if !found {
-			return 0
-		}
-	}
-
-	// Store match positions for use in applyLookups
-	ctx.MatchPositions = matchPositions
-
-	// Apply lookups
-	ccs.applyLookups(ctx, ccs.lookupRecords, inputLen)
-	return 1
+	return 0
 }
 
 // applyLookups applies lookup records to matched input positions.
@@ -4174,49 +3876,22 @@ func (r *ReverseChainSingleSubst) Apply(ctx *OTApplyContext) int {
 		return 0
 	}
 
-	// Match backtrack using skippy iteration (skip marks/ignorables per LookupFlag).
-	// HarfBuzz: match_backtrack() uses iter_context.prev() which skips via MaySkip.
-	// Backtrack goes to lower indices from current position.
-	{
-		j := ctx.Buffer.Idx - 1
-		for i := 0; i < len(r.backtrackCoverages); i++ {
-			// Skip ignorable glyphs (marks, default ignorables, etc.)
-			for j >= 0 && ctx.ShouldSkipContextGlyph(j) {
-				j--
-			}
-			if j < 0 {
-				return 0
-			}
-			if r.backtrackCoverages[i].GetCoverage(ctx.Buffer.Info[j].GlyphID) == NotCovered {
-				return 0
-			}
-			j--
-		}
-	}
+	// HarfBuzz: OT/Layout/GSUB/ReverseChainSingleSubstFormat1.hh:235-272
+	startIndex, endIndex := 0, 0
+	if ctx.matchBacktrack(coverageIndices(0, len(r.backtrackCoverages)), coverageMatchFunc(r.backtrackCoverages), &startIndex) &&
+		ctx.matchLookahead(coverageIndices(0, len(r.lookaheadCoverages)), coverageMatchFunc(r.lookaheadCoverages),
+			ctx.Buffer.Idx+1, &endIndex) {
+		ctx.Buffer.unsafeToBreakFromOutbuffer(startIndex, endIndex)
 
-	// Match lookahead using skippy iteration (skip marks/ignorables per LookupFlag).
-	// HarfBuzz: match_lookahead() uses iter_context.next() which skips via MaySkip.
-	// Lookahead goes to higher indices from current position.
-	{
-		j := ctx.Buffer.Idx + 1
-		for i := 0; i < len(r.lookaheadCoverages); i++ {
-			// Skip ignorable glyphs (marks, default ignorables, etc.)
-			for j < len(ctx.Buffer.Info) && ctx.ShouldSkipContextGlyph(j) {
-				j++
-			}
-			if j >= len(ctx.Buffer.Info) {
-				return 0
-			}
-			if r.lookaheadCoverages[i].GetCoverage(ctx.Buffer.Info[j].GlyphID) == NotCovered {
-				return 0
-			}
-			j++
-		}
-	}
+		ctx.ReplaceGlyphInplace(r.substitutes[coverageIndex])
 
-	// Replace glyph in place (don't advance index - reverse lookup handles this)
-	ctx.Buffer.Info[ctx.Buffer.Idx].GlyphID = r.substitutes[coverageIndex]
-	return 1
+		// Note: We DON'T decrease buffer->idx. The main loop does it for
+		// us. This is useful for preventing surprises if someone calls us
+		// through a Context lookup.
+		return 1
+	}
+	ctx.Buffer.unsafeToConcatFromOutbuffer(startIndex, endIndex)
+	return 0
 }
 
 // ApplyLookupReverseWithGDEF applies this lookup in reverse order with GDEF-based glyph filtering.

@@ -42,39 +42,8 @@ func isThaiAboveBaseMark(cp Codepoint) bool {
 		u == 0x0E3B // Note: 0x0E3B is included in HarfBuzz
 }
 
-// mergeOutClusters merges clusters in the output buffer range [start, end).
-// HarfBuzz equivalent: merge_out_clusters() in hb-buffer.cc:584-620
-func mergeOutClusters(buf *Buffer, start, end int) {
-	if end-start < 2 {
-		return
-	}
-
-	// Find minimum cluster in range
-	cluster := buf.outInfo[start].Cluster
-	for i := start + 1; i < end; i++ {
-		if buf.outInfo[i].Cluster < cluster {
-			cluster = buf.outInfo[i].Cluster
-		}
-	}
-
-	// Extend start backwards if adjacent glyphs have same cluster
-	for start > 0 && buf.outInfo[start-1].Cluster == buf.outInfo[start].Cluster {
-		start--
-	}
-
-	// Extend end forwards if adjacent glyphs have same cluster
-	for end < buf.outLen && buf.outInfo[end-1].Cluster == buf.outInfo[end].Cluster {
-		end++
-	}
-
-	// Set all glyphs in range to minimum cluster
-	for i := start; i < end; i++ {
-		buf.outInfo[i].Cluster = cluster
-	}
-}
-
 // preprocessTextThai implements Sara Am decomposition and reordering.
-// HarfBuzz equivalent: preprocess_text_thai() in hb-ot-shaper-thai.cc:265-372
+// HarfBuzz equivalent: preprocess_text_thai() in hb-ot-shaper-thai.cc:264-369
 //
 // When you have a SARA AM, decompose it in NIKHAHIT + SARA AA, *and* move the
 // NIKHAHIT backwards over any above-base marks.
@@ -126,7 +95,7 @@ func (s *Shaper) preprocessTextThai(buf *Buffer) {
 		if start+2 < end {
 			// Move Nikhahit (end-2) to the beginning (start)
 			// Merge clusters first
-			mergeOutClusters(buf, start, end)
+			buf.mergeOutClusters(start, end)
 
 			// Save Nikhahit
 			t := buf.outInfo[end-2]
@@ -136,12 +105,14 @@ func (s *Shaper) preprocessTextThai(buf *Buffer) {
 
 			// Place Nikhahit at start
 			buf.outInfo[start] = t
-		} else {
-			// Since we decomposed, and NIKHAHIT is combining, merge clusters with the
-			// previous cluster.
-			if start > 0 {
-				mergeOutClusters(buf, start-1, end)
-			}
+		}
+
+		// Since we decomposed, and NIKHAHIT is combining, merge clusters with the
+		// previous cluster.
+		// HarfBuzz: merge_out_grapheme_clusters (harfbuzz#5750), at the
+		// character cluster levels only marked unsafe to break
+		if start > 0 {
+			buf.mergeOutGraphemeClusters(start-1, end)
 		}
 	}
 
@@ -177,7 +148,7 @@ func (s *Shaper) shapeThai(buf *Buffer, features []Feature) {
 	s.applyGSUB(buf, gsubFeatures)
 	s.setBaseAdvances(buf)
 	// Thai shaper uses LATE zero width marks (HarfBuzz: HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_LATE)
-	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate)
+	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate, false)
 
 	// Note: Thai does NOT use fallback positioning (fallback_position = false in HarfBuzz)
 	// So we don't call applyKernTableFallback here

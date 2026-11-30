@@ -261,7 +261,7 @@ func hasArabicJoining(script Tag) bool {
 		MakeTag('M', 'a', 'n', 'd'), // Mandaic
 		MakeTag('M', 'a', 'n', 'i'), // Manichaean
 		MakeTag('M', 'o', 'n', 'g'), // Mongolian
-		MakeTag('N', 'k', 'o', 'o'), // N'Ko
+		MakeTag('N', 'k', 'o', ' '), // N'Ko (textshape tags Nkoo as 'Nko ', see unicode_script.go)
 		MakeTag('O', 'u', 'g', 'r'), // Old Uyghur
 		MakeTag('P', 'h', 'a', 'g'), // Phags-pa
 		MakeTag('P', 'h', 'l', 'p'), // Psalter Pahlavi

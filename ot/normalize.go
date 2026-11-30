@@ -55,31 +55,33 @@ func (s *Shaper) normalizeBuffer(buf *Buffer, mode NormalizationMode) {
 	// HarfBuzz equivalent: hb-ot-shape-normalize.cc:322-367
 	decomposed := s.decomposeBuffer(buf, mode != NormalizationModeDecomposed)
 
+	// HarfBuzz: buffer->sync () after the first round, the buffer holds
+	// the decomposed characters.
+	buf.Info = append(buf.Info[:0], decomposed...)
+	buf.Idx = 0
+	needed := len(buf.Info)
+	if cap(buf.Pos) >= needed {
+		buf.Pos = buf.Pos[:needed]
+		clear(buf.Pos)
+	} else {
+		buf.Pos = make([]GlyphPos, needed)
+	}
+
 	// Phase 2: Reorder marks by combining class
 	// HarfBuzz equivalent: hb-ot-shape-normalize.cc:370-400
-	s.reorderMarks(decomposed)
+	s.reorderMarks(buf)
 
 	// Phase 2b: Unhide CGJ between marks with correct CCC order
 	// HarfBuzz equivalent: hb-ot-shape-normalize.cc:402-414
 	// CGJ (U+034F) should NOT be skipped during GSUB context matching if it's
 	// between two marks where the preceding mark has CCC <= following mark's CCC.
 	// This allows CGJ to be "transparent" in such cases.
-	unhideCGJ(decomposed)
+	unhideCGJ(buf.Info)
 
 	// Phase 3: Recompose if mode allows
 	// HarfBuzz equivalent: hb-ot-shape-normalize.cc:418-473
 	if mode == NormalizationModeComposedDiacritics {
-		decomposed = s.recomposeBuffer(buf, decomposed)
-	}
-
-	// Update buffer
-	buf.Info = decomposed
-	needed := len(decomposed)
-	if cap(buf.Pos) >= needed {
-		buf.Pos = buf.Pos[:needed]
-		clear(buf.Pos)
-	} else {
-		buf.Pos = make([]GlyphPos, needed)
+		s.recomposeBuffer(buf)
 	}
 }
 
@@ -148,7 +150,16 @@ func (s *Shaper) decomposeBuffer(buf *Buffer, mightShortCircuit bool) []GlyphInf
 
 // decomposeCurrentCharacter decomposes a single character, appending results.
 // HarfBuzz equivalent: decompose_current_character() in hb-ot-shape-normalize.cc:148-184
+//
+// HarfBuzz copies the current character for every output character
+// (output_char, next_char), so the output keeps its glyph flags.
 func (s *Shaper) decomposeCurrentCharacter(result *[]GlyphInfo, info *GlyphInfo, shortCircuit bool) {
+	first := len(*result)
+	defer func() {
+		for i := first; i < len(*result); i++ {
+			(*result)[i].Flags = info.Flags
+		}
+	}()
 	cp := info.Codepoint
 	cluster := info.Cluster
 	glyphProps := info.GlyphProps
@@ -284,7 +295,8 @@ func unhideCGJ(info []GlyphInfo) {
 //
 // After sorting marks by combining class, this function optionally calls
 // a script-specific reorder callback (e.g., for Arabic mark reordering).
-func (s *Shaper) reorderMarks(info []GlyphInfo) {
+func (s *Shaper) reorderMarks(buf *Buffer) {
+	info := buf.Info
 	n := len(info)
 	if n < 2 {
 		return
@@ -313,106 +325,81 @@ func (s *Shaper) reorderMarks(info []GlyphInfo) {
 			continue
 		}
 
-		// Stable sort by combining class
-		// HarfBuzz equivalent: buffer->sort() with compare_combining_class
-		sortMarksByCombiningClass(info[start:end])
+		// Stable sort by combining class, merging the clusters of moved marks
+		// HarfBuzz equivalent: buffer->sort (i, end, compare_combining_class)
+		buf.sort(start, end, compareCombiningClass)
 
 		// Call script-specific mark reordering callback if set
 		// HarfBuzz equivalent: plan->shaper->reorder_marks() in hb-ot-shape-normalize.cc:394-395
 		if s.reorderMarksCallback != nil {
-			s.reorderMarksCallback(info, start, end)
+			s.reorderMarksCallback(buf, start, end)
 		}
 	}
 }
 
-// sortMarksByCombiningClass performs a stable insertion sort on marks by combining class.
-// HarfBuzz equivalent: buffer->sort() in hb-buffer.cc:2173-2191
-// When elements are moved during sorting, clusters in the affected range are merged.
-// This is critical for correct cluster assignment after mark reordering.
-func sortMarksByCombiningClass(marks []GlyphInfo) {
-	for i := 1; i < len(marks); i++ {
-		ccI := getModifiedCombiningClass(marks[i].Codepoint)
-		j := i
-		for j > 0 && getModifiedCombiningClass(marks[j-1].Codepoint) > ccI {
-			j--
-		}
-		if i == j {
-			continue
-		}
-		// Merge clusters in [j, i+1) before moving — matches HarfBuzz line 2184
-		mergeClustersSlice(marks, j, i+1)
-		// Move item i to position j, shift everything in between
-		t := marks[i]
-		copy(marks[j+1:i+1], marks[j:i])
-		marks[j] = t
+// compareCombiningClass orders two characters by combining class.
+// HarfBuzz equivalent: compare_combining_class() in hb-ot-shape-normalize.cc:269-276
+func compareCombiningClass(pa, pb *GlyphInfo) int {
+	a := getModifiedCombiningClass(pa.Codepoint)
+	b := getModifiedCombiningClass(pb.Codepoint)
+	switch {
+	case a < b:
+		return -1
+	case a == b:
+		return 0
 	}
+	return 1
 }
 
-// recomposeBuffer performs the recomposition phase.
+// recomposeBuffer performs the recomposition phase on buf.Info, through
+// the output buffer as in HarfBuzz.
 // HarfBuzz equivalent: hb-ot-shape-normalize.cc:418-473
-func (s *Shaper) recomposeBuffer(buf *Buffer, info []GlyphInfo) []GlyphInfo {
-	if len(info) < 2 {
-		return info
+func (s *Shaper) recomposeBuffer(buf *Buffer) {
+	if len(buf.Info) < 2 {
+		return
 	}
 
-	if cap(buf.scratch2) >= len(info) {
-		buf.scratch2 = buf.scratch2[:0]
-	} else {
-		buf.scratch2 = make([]GlyphInfo, 0, len(info))
-	}
-	result := buf.scratch2
-	result = append(result, info[0])
-	starterIdx := 0
-
-	for i := 1; i < len(info); i++ {
+	buf.clearOutput()
+	count := len(buf.Info)
+	starter := 0
+	buf.nextGlyph()
+	for buf.Idx < count {
+		cur := &buf.Info[buf.Idx]
 		// Only try to compose marks (ccc != 0) with the starter
 		// HarfBuzz: "We don't try to compose a non-mark character with its preceding starter"
-		ccc := getModifiedCombiningClass(info[i].Codepoint)
-		if ccc == 0 {
-			// Non-mark: becomes new starter
-			result = append(result, info[i])
-			starterIdx = len(result) - 1
-			continue
-		}
-
-		// Check if we can compose this mark with the starter
-		// Condition: nothing between starter and this mark has ccc >= current ccc
-		// (i.e., blocked if there's an intervening mark with same or higher ccc)
-		canCompose := true
-		if starterIdx < len(result)-1 {
-			prevCCC := getModifiedCombiningClass(result[len(result)-1].Codepoint)
-			if prevCCC >= ccc {
-				canCompose = false
-			}
-		}
-
-		if canCompose {
-			// Check compose filter callback (e.g., USE compose_use prevents mark recomposition)
-			if s.composeFilter != nil && !s.composeFilter(result[starterIdx].Codepoint, info[i].Codepoint) {
-				result = append(result, info[i])
-				continue
-			}
-			// Try to compose starter + current mark
-			composed, ok := unicodeCompose(result[starterIdx].Codepoint, info[i].Codepoint)
+		ccc := getModifiedCombiningClass(cur.Codepoint)
+		if ccc != 0 &&
+			// If there's anything between the starter and this char, they
+			// should have CCC smaller than this character's.
+			(starter == buf.outLen-1 ||
+				getModifiedCombiningClass(buf.outInfo[buf.outLen-1].Codepoint) < ccc) &&
+			// Compose filter callback (e.g., USE compose_use prevents mark recomposition)
+			(s.composeFilter == nil || s.composeFilter(buf.outInfo[starter].Codepoint, cur.Codepoint)) {
+			composed, ok := unicodeCompose(buf.outInfo[starter].Codepoint, cur.Codepoint)
 			if ok && !isCompositionExclusion(composed) {
-				// Check if font has the composed glyph
+				// And the font has glyph for the composite.
 				if glyph, found := s.cmap.Lookup(composed); found && glyph != 0 {
-					// Compose!
-					result[starterIdx].Codepoint = composed
-					// Merge clusters: use minimum cluster value
-					if info[i].Cluster < result[starterIdx].Cluster {
-						result[starterIdx].Cluster = info[i].Cluster
-					}
+					// Composes.
+					buf.nextGlyph() // Copy to out-buffer.
+					buf.mergeOutClusters(starter, buf.outLen)
+					// Remove the second composable.
+					buf.outLen--
+					buf.outInfo = buf.outInfo[:buf.outLen]
+					// Modify starter and carry on.
+					buf.outInfo[starter].Codepoint = composed
 					continue
 				}
 			}
 		}
 
-		// Can't compose: keep the mark
-		result = append(result, info[i])
-	}
+		// Blocked, or doesn't compose.
+		buf.nextGlyph()
 
-	return result
+		if ccc == 0 {
+			starter = buf.outLen - 1
+		}
+	}
+	buf.sync()
 }
 
 // getGlyphInfoCombiningClass returns the effective combining class for a GlyphInfo.

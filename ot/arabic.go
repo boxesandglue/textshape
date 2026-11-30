@@ -260,7 +260,9 @@ func joiningTypeColumn(jt JoiningType) int {
 
 // arabicJoining performs Arabic joining analysis on the buffer.
 // It sets the ArabicAction for each glyph in the buffer.
-// hb-ot-shaper-arabic.cc:299-374 (arabic_joining)
+// HarfBuzz equivalent: hb-ot-shaper-arabic.cc:300-375 (arabic_joining).
+// HarfBuzz numbers the joining types like the state table columns
+// (col), textshape not, so the comparisons with JOINING_TYPE_R use col.
 func (s *Shaper) arabicJoining(buf *Buffer) []ArabicAction {
 	if len(buf.Info) == 0 {
 		return nil
@@ -295,9 +297,20 @@ func (s *Shaper) arabicJoining(buf *Buffer) []ArabicAction {
 		col := joiningTypeColumn(jt)
 		entry := arabicStateTable[state][col]
 
-		// Apply previous action
-		if prevI >= 0 && entry.prevAction != arabicActionNone {
+		if entry.prevAction != arabicActionNone && prevI >= 0 {
 			actions[prevI] = entry.prevAction
+			buf.safeToInsertTatweel(prevI, i+1)
+		} else {
+			if prevI < 0 {
+				if col >= 2 { // this_type >= JOINING_TYPE_R
+					buf.unsafeToConcatFromOutbuffer(0, i+1)
+				}
+			} else {
+				// States 2 to 5 have a possible prev_action.
+				if col >= 2 || (2 <= state && state <= 5) {
+					buf.unsafeToConcat(prevI, i+1)
+				}
+			}
 		}
 
 		// Set current action
@@ -316,8 +329,14 @@ func (s *Shaper) arabicJoining(buf *Buffer) []ArabicAction {
 		}
 		col := joiningTypeColumn(jt)
 		entry := arabicStateTable[state][col]
-		if prevI >= 0 && entry.prevAction != arabicActionNone {
+		if entry.prevAction != arabicActionNone && prevI >= 0 {
 			actions[prevI] = entry.prevAction
+			buf.safeToInsertTatweel(prevI, len(buf.Info))
+		} else if 2 <= state && state <= 5 && prevI >= 0 {
+			// States 2 to 5 have a possible prev_action. HarfBuzz calls
+			// unsafe_to_concat (UINT_MAX, len) without a previous glyph,
+			// which the range check ignores.
+			buf.unsafeToConcat(prevI, len(buf.Info))
 		}
 		break
 	}

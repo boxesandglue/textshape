@@ -138,6 +138,9 @@ func (s *Shaper) shapeUSE(buf *Buffer, features []Feature) {
 	// In HarfBuzz, setup_syllables_use() does: find_syllables + setup_rphf_mask + setup_topographical_masks
 	hasBroken := s.findUSESyllables(buf)
 
+	// HarfBuzz: setup_syllables_use(), hb-ot-shaper-use.cc:313-326
+	unsafeToBreakSyllables(buf)
+
 	// Step 4b: Setup rphf mask (before pre-processing, like HarfBuzz)
 	// HarfBuzz: setup_rphf_mask() called inside setup_syllables_use()
 	s.setupRphfMask(buf)
@@ -496,7 +499,7 @@ func (s *Shaper) movePreBasesBackward(buf *Buffer, start, end int) {
 }
 
 // setupTopographicalMasks sets up masks for isol/init/medi/fina features.
-// HarfBuzz equivalent: setup_topographical_masks() in hb-ot-shaper-use.cc:231-294
+// HarfBuzz equivalent: setup_topographical_masks() in hb-ot-shaper-use.cc:231-310
 var joiningFormToMask = [4]uint32{
 	MaskIsol, // JoiningFormIsol
 	MaskInit, // JoiningFormInit
@@ -505,79 +508,116 @@ var joiningFormToMask = [4]uint32{
 }
 
 func (s *Shaper) setupTopographicalMasks(buf *Buffer) {
-	n := len(buf.Info)
-	if n == 0 {
-		return
-	}
-
-	// HarfBuzz equivalent: setup_topographical_masks() in hb-ot-shaper-use.cc:231-294
-	// HarfBuzz uses plan->map.get_1_mask() to get actual masks from the compiled map.
-	// We use hardcoded masks. If the mask equals the global mask (meaning the feature
-	// is not in the font), HarfBuzz sets it to 0.
-	masks := joiningFormToMask
+	// HarfBuzz uses plan->map.get_1_mask(); a feature the font does not
+	// have gets mask 0. textshape assigns the topographical masks fixed
+	// bits, so look the features up the way CompileMap does.
+	var masks [4]uint32
 	var allMasks uint32
+	found := s.useTopographicalFeaturesFound(buf)
 	for i := 0; i < 4; i++ {
+		if found[i] {
+			masks[i] = joiningFormToMask[i]
+		}
 		allMasks |= masks[i]
 	}
 	if allMasks == 0 {
 		return
 	}
-	// HarfBuzz: hb_mask_t other_masks = ~all_masks;
 	otherMasks := ^allMasks
 
-	var lastStart int
+	info := buf.Info
+	n := len(info)
+	lastStart := 0
 	lastForm := JoiningFormNone
-
-	i := 0
-	for i < n {
-		syllable := buf.Info[i].Syllable
-		start := i
-
-		end := i + 1
-		for end < n && buf.Info[end].Syllable == syllable {
+	for start := 0; start < n; {
+		end := start + 1
+		for end < n && info[end].Syllable == info[start].Syllable {
 			end++
 		}
 
-		syllableType := USESyllableType(buf.Info[start].Syllable & 0x0F)
+		syllableType := USESyllableType(info[start].Syllable & 0x0F)
+		// Generic bases can take marks, but don't join neighbouring words.
+		base := start
+		if USECategory(info[base].USECategory) == USE_R || USECategory(info[base].USECategory) == USE_CS {
+			base++
+		}
+		if base < end && USECategory(info[base].USECategory) == USE_GB {
+			syllableType = USE_NonCluster
+		}
 
-		if syllableType == USE_HieroglyphCluster || syllableType == USE_NonCluster {
+		switch syllableType {
+		case USE_HieroglyphCluster, USE_NonCluster, USE_SymbolCluster:
+			// These don't join.
+			if lastForm != JoiningFormNone {
+				buf.unsafeToConcat(lastStart, end)
+			}
 			lastForm = JoiningFormNone
-			i = end
-			continue
-		}
 
-		join := lastForm == JoiningFormFina || lastForm == JoiningFormIsol
+		case USE_ViramaTerminatedCluster, USE_SakotTerminatedCluster, USE_StandardCluster,
+			USE_NumberJoinerTerminatedCluster, USE_NumeralCluster, USE_BrokenCluster:
+			join := lastForm == JoiningFormFina || lastForm == JoiningFormIsol
+			buf.unsafeToConcat(lastStart, end)
 
-		if join {
-			// HarfBuzz: Fixup previous syllable's form
-			var newForm JoiningForm
-			if lastForm == JoiningFormFina {
-				newForm = JoiningFormMedi
+			if join {
+				buf.unsafeToBreak(lastStart, end)
+				// Fixup previous syllable's form.
+				if lastForm == JoiningFormFina {
+					lastForm = JoiningFormMedi
+				} else {
+					lastForm = JoiningFormInit
+				}
+				for i := lastStart; i < start; i++ {
+					info[i].Mask = (info[i].Mask & otherMasks) | masks[lastForm]
+				}
+			}
+
+			// Form for this syllable.
+			if join {
+				lastForm = JoiningFormFina
 			} else {
-				newForm = JoiningFormInit
+				lastForm = JoiningFormIsol
 			}
-			// HarfBuzz: info[i].mask = (info[i].mask & other_masks) | masks[last_form]
-			// REPLACE topographical bits, don't just OR
-			for j := lastStart; j < start; j++ {
-				buf.Info[j].Mask = (buf.Info[j].Mask & otherMasks) | masks[newForm]
+			for i := start; i < end; i++ {
+				info[i].Mask = (info[i].Mask & otherMasks) | masks[lastForm]
 			}
-		}
-
-		var thisForm JoiningForm
-		if join {
-			thisForm = JoiningFormFina
-		} else {
-			thisForm = JoiningFormIsol
-		}
-		// HarfBuzz: info[i].mask = (info[i].mask & other_masks) | masks[last_form]
-		for j := start; j < end; j++ {
-			buf.Info[j].Mask = (buf.Info[j].Mask & otherMasks) | masks[thisForm]
 		}
 
 		lastStart = start
-		lastForm = thisForm
-		i = end
+		// ZWNJ can be retained inside the preceding syllable.
+		for i := start; i < end; i++ {
+			if USECategory(info[i].USECategory) == USE_ZWNJ {
+				lastForm = JoiningFormNone
+				break
+			}
+		}
+		start = end
 	}
+}
+
+// useTopographicalFeaturesFound reports for isol, init, medi and fina
+// (in JoiningForm order) whether the font has lookups for them in the
+// script and language of buf, like a non-zero plan->map.get_1_mask().
+func (s *Shaper) useTopographicalFeaturesFound(buf *Buffer) [4]bool {
+	var found [4]bool
+	features := make([]Feature, len(useTopographicalFeatures))
+	for i, tag := range useTopographicalFeatures {
+		features[i] = Feature{Tag: tag, Value: 1}
+	}
+	m := CompileMap(s.gsub, s.gpos, features, buf.Script, buf.Language)
+	mark := func(tag Tag) {
+		for i, t := range useTopographicalFeatures {
+			if t == tag {
+				found[i] = true
+			}
+		}
+	}
+	for _, l := range m.GSUBLookups {
+		mark(l.FeatureTag)
+	}
+	for _, l := range m.GPOSLookups {
+		mark(l.FeatureTag)
+	}
+	return found
 }
 
 // applyUSEOtherFeatures applies post-reordering features including horizontal features.

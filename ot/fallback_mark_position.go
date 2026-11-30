@@ -34,7 +34,7 @@ const (
 
 // fallbackMarkPosition performs fallback mark positioning on a buffer.
 // This is called when GPOS mark positioning is not available.
-// Source: HarfBuzz _hb_ot_shape_fallback_mark_position() in hb-ot-shape-fallback.cc:456-483
+// HarfBuzz equivalent: _hb_ot_shape_fallback_mark_position() in hb-ot-shape-fallback.cc:468-492
 func (s *Shaper) fallbackMarkPosition(buf *Buffer) {
 	if s.glyf == nil || s.hmtx == nil {
 		return
@@ -43,8 +43,8 @@ func (s *Shaper) fallbackMarkPosition(buf *Buffer) {
 	// Process each cluster
 	start := 0
 	for i := 1; i < len(buf.Info); i++ {
-		// Start new cluster at non-mark glyphs
-		if getModifiedCombiningClass(buf.Info[i].Codepoint) == 0 {
+		info := &buf.Info[i]
+		if !IsUnicodeMark(info.Codepoint) && !infoIsHidden(info) && !infoIsDefaultIgnorable(info) {
 			s.positionCluster(buf, start, i)
 			start = i
 		}
@@ -63,20 +63,21 @@ func (s *Shaper) positionCluster(buf *Buffer, start, end int) {
 }
 
 // positionClusterImpl implements the cluster positioning logic.
-// Source: HarfBuzz position_cluster_impl() in hb-ot-shape-fallback.cc:411-439
+// HarfBuzz equivalent: position_cluster_impl() in hb-ot-shape-fallback.cc:425-452
 func (s *Shaper) positionClusterImpl(buf *Buffer, start, end int) {
-	// Find base glyphs and their following marks
+	// Find the base glyph
 	for i := start; i < end; i++ {
-		if getCombiningClass(buf.Info[i].Codepoint) == 0 {
-			// Found a base glyph - find its marks
+		if !IsUnicodeMark(buf.Info[i].Codepoint) {
+			// Find mark glyphs
 			j := i + 1
-			for j < end {
-				// Skip hidden and default-ignorable glyphs
-				// TODO: implement isHidden and isDefaultIgnorable checks
-				if getCombiningClass(buf.Info[j].Codepoint) == 0 {
+			for ; j < end; j++ {
+				info := &buf.Info[j]
+				if infoIsHidden(info) || infoIsDefaultIgnorable(info) {
+					continue
+				}
+				if !IsUnicodeMark(info.Codepoint) {
 					break
 				}
-				j++
 			}
 
 			// Position marks around this base
@@ -91,6 +92,9 @@ func (s *Shaper) positionClusterImpl(buf *Buffer, start, end int) {
 // positionAroundBaseImpl positions marks around a base glyph.
 // Source: HarfBuzz position_around_base() in hb-ot-shape-fallback.cc:315-409
 func (s *Shaper) positionAroundBaseImpl(buf *Buffer, base, end int) {
+	// HarfBuzz line 334
+	buf.unsafeToBreak(base, end)
+
 	// Get base extents
 	baseExtents, ok := s.glyf.GetGlyphExtents(buf.Info[base].GlyphID)
 	if !ok {
@@ -411,4 +415,18 @@ func (s *Shaper) zeroMarkAdvances(buf *Buffer, start, end int) {
 			buf.Pos[i].YAdvance = 0
 		}
 	}
+}
+
+// infoIsHidden reports whether the glyph is a hidden default ignorable
+// (CGJ, Mongolian FVS, tags).
+// HarfBuzz equivalent: _hb_glyph_info_is_hidden() in hb-ot-layout.hh
+func infoIsHidden(info *GlyphInfo) bool {
+	return info.GlyphProps&GlyphPropsHidden != 0
+}
+
+// infoIsDefaultIgnorable reports whether the glyph is a default ignorable
+// that was not substituted.
+// HarfBuzz equivalent: _hb_glyph_info_is_default_ignorable() in hb-ot-layout.hh:355-359
+func infoIsDefaultIgnorable(info *GlyphInfo) bool {
+	return info.GlyphProps&GlyphPropsDefaultIgnorable != 0 && info.GlyphProps&GlyphPropsSubstituted == 0
 }

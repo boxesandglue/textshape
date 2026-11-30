@@ -210,27 +210,7 @@ func (s *Shaper) setupMyanmarCategories(buf *Buffer) []MyanmarCategory {
 func (s *Shaper) setupSyllablesMyanmar(buf *Buffer, categories []MyanmarCategory) bool {
 	hasBroken := FindSyllablesMyanmar(buf, categories)
 
-	// Mark syllables as unsafe to break
-	// HarfBuzz: foreach_syllable (buffer, start, end) buffer->unsafe_to_break (start, end);
-	n := len(buf.Info)
-	if n == 0 {
-		return hasBroken
-	}
-
-	i := 0
-	for i < n {
-		syllable := buf.Info[i].Syllable
-		start := i
-		end := i + 1
-		for end < n && buf.Info[end].Syllable == syllable {
-			end++
-		}
-		// Merge clusters within syllable
-		if end > start+1 {
-			buf.MergeClusters(start, end)
-		}
-		i = end
-	}
+	unsafeToBreakSyllables(buf)
 
 	return hasBroken
 }
@@ -335,7 +315,7 @@ func (s *Shaper) initialReorderingConsonantSyllableMyanmar(buf *Buffer, start, e
 
 	// Sort by position
 	// HarfBuzz: buffer->sort (start, end, compare_myanmar_order);
-	s.sortMyanmarSyllable(buf, start, end)
+	buf.sort(start, end, compareMyanmarOrder)
 
 	// Flip left-matra sequence
 	// HarfBuzz: lines 276-300
@@ -361,26 +341,6 @@ func (s *Shaper) initialReorderingConsonantSyllableMyanmar(buf *Buffer, start, e
 				buf.ReverseRange(i, j+1)
 				i = j + 1
 			}
-		}
-	}
-}
-
-// sortMyanmarSyllable sorts glyphs within a syllable by Myanmar position.
-// HarfBuzz equivalent: buffer->sort() with compare_myanmar_order
-func (s *Shaper) sortMyanmarSyllable(buf *Buffer, start, end int) {
-	if end-start < 2 {
-		return
-	}
-
-	// Stable sort by position
-	// Use insertion sort for stability (small arrays)
-	for i := start + 1; i < end; i++ {
-		j := i
-		for j > start && compareMyanmarOrder(&buf.Info[j-1], &buf.Info[j]) > 0 {
-			// Swap
-			buf.Info[j-1], buf.Info[j] = buf.Info[j], buf.Info[j-1]
-			buf.Pos[j-1], buf.Pos[j] = buf.Pos[j], buf.Pos[j-1]
-			j--
 		}
 	}
 }

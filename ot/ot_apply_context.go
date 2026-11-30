@@ -286,29 +286,6 @@ func (ctx *OTApplyContext) MayMatch(index int, contextMatch bool) MayMatchResult
 	return MatchMaybe
 }
 
-// MayMatchInfo is like MayMatch but takes a GlyphInfo pointer directly.
-// This is needed for backtrack matching which uses the output buffer, not input.
-func (ctx *OTApplyContext) MayMatchInfo(info *GlyphInfo, contextMatch bool) MayMatchResult {
-	if info == nil {
-		return MatchNo
-	}
-
-	var mask uint32 = 0xFFFFFFFF
-	if !contextMatch {
-		mask = ctx.FeatureMask
-	}
-
-	if mask != 0 && (info.Mask&mask) == 0 {
-		return MatchNo
-	}
-
-	if ctx.PerSyllable && ctx.MatchSyllable != 0 && info.Syllable != ctx.MatchSyllable {
-		return MatchNo
-	}
-
-	return MatchMaybe
-}
-
 // MaySkip checks if a glyph should be skipped.
 // HarfBuzz equivalent: matcher_t::may_skip() in hb-ot-layout-gsubgpos.hh:453-470
 func (ctx *OTApplyContext) MaySkip(index int, contextMatch bool) MaySkipResult {
@@ -331,7 +308,9 @@ func (ctx *OTApplyContext) MaySkip(index int, contextMatch bool) MaySkipResult {
 	//             return SKIP_MAYBE
 	// Use GlyphProps flags instead of checking Codepoint
 	// (Codepoint may be 0 after normalization)
-	if (info.GlyphProps & GlyphPropsDefaultIgnorable) != 0 {
+	// HarfBuzz: _hb_glyph_info_is_default_ignorable is false once the
+	// glyph was substituted (hb-ot-layout.hh:355-359).
+	if info.GlyphProps&GlyphPropsDefaultIgnorable != 0 && info.GlyphProps&GlyphPropsSubstituted == 0 {
 		// Determine ignore flags based on table type and context
 		// HarfBuzz: ignore_zwnj = c->table_index == 1 || (context_match && c->auto_zwnj)
 		ignoreZWNJ := ctx.TableType == TableGPOS || (contextMatch && ctx.AutoZWNJ)
@@ -362,17 +341,23 @@ func (ctx *OTApplyContext) MaySkip(index int, contextMatch bool) MaySkipResult {
 // This is needed for backtrack matching which uses the output buffer, not input.
 // HarfBuzz: prev() in skipping_iterator_t uses out_info, not info.
 func (ctx *OTApplyContext) MaySkipInfo(info *GlyphInfo, contextMatch bool) MaySkipResult {
+	return ctx.maySkipInfo(info, contextMatch, ctx.LookupFlag)
+}
+
+// maySkipInfo is MaySkipInfo with explicit lookup props.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:979-998 (matcher_t::may_skip)
+func (ctx *OTApplyContext) maySkipInfo(info *GlyphInfo, contextMatch bool, lookupProps uint16) MaySkipResult {
 	if info == nil {
 		return SkipYes
 	}
 
 	// Check glyph property (LookupFlag, GDEF)
-	if !ctx.CheckGlyphProperty(info) {
+	if !ctx.checkGlyphProperty(info, lookupProps) {
 		return SkipYes
 	}
 
-	// Check default ignorables
-	if (info.GlyphProps & GlyphPropsDefaultIgnorable) != 0 {
+	// Check default ignorables (hb-ot-layout.hh:355-359)
+	if info.GlyphProps&GlyphPropsDefaultIgnorable != 0 && info.GlyphProps&GlyphPropsSubstituted == 0 {
 		ignoreZWNJ := ctx.TableType == TableGPOS || (contextMatch && ctx.AutoZWNJ)
 		ignoreZWJ := contextMatch || ctx.AutoZWJ
 		ignoreHidden := ctx.TableType == TableGPOS
@@ -394,19 +379,25 @@ func (ctx *OTApplyContext) MaySkipInfo(info *GlyphInfo, contextMatch bool) MaySk
 // CheckGlyphProperty checks if a glyph matches the lookup properties.
 // HarfBuzz equivalent: check_glyph_property() in hb-ot-layout-gsubgpos.hh:829-844
 func (ctx *OTApplyContext) CheckGlyphProperty(info *GlyphInfo) bool {
-	// Get glyph properties from GDEF
-	var glyphProps uint16
-	if ctx.GDEF != nil && ctx.HasGlyphClasses {
-		glyphProps = uint16(ctx.GDEF.GetGlyphClass(info.GlyphID))
-	}
+	return ctx.checkGlyphProperty(info, ctx.LookupFlag)
+}
 
-	// Convert glyph class to properties
-	// HarfBuzz: _hb_glyph_info_get_glyph_props()
-	props := glyphClassToProps(glyphProps)
+// checkGlyphProperty is CheckGlyphProperty with explicit lookup props.
+func (ctx *OTApplyContext) checkGlyphProperty(info *GlyphInfo, lookupProps uint16) bool {
+	// HarfBuzz: _hb_glyph_info_get_glyph_props(). With GDEF glyph
+	// classes the class of the current glyph comes from GDEF; without,
+	// HarfBuzz uses the classes hb_synthesize_glyph_classes stored in the
+	// glyph props (synthesizeGlyphClasses).
+	var props uint16
+	if ctx.GDEF != nil && ctx.HasGlyphClasses {
+		props = glyphClassToProps(uint16(ctx.GDEF.GetGlyphClass(info.GlyphID)))
+	} else {
+		props = info.GlyphProps & (glyphPropsBase | glyphPropsLigature | glyphPropsMark)
+	}
 
 	// Check if glyph class should be ignored
 	// HarfBuzz: if (glyph_props & match_props & LookupFlag::IgnoreFlags) return false
-	ignoreFlags := ctx.LookupFlag & (LookupFlagIgnoreBaseGlyphs | LookupFlagIgnoreLigatures | LookupFlagIgnoreMarks)
+	ignoreFlags := lookupProps & (LookupFlagIgnoreBaseGlyphs | LookupFlagIgnoreLigatures | LookupFlagIgnoreMarks)
 	if props&ignoreFlags != 0 {
 		return false
 	}
@@ -414,7 +405,7 @@ func (ctx *OTApplyContext) CheckGlyphProperty(info *GlyphInfo) bool {
 	// Check mark properties
 	// HarfBuzz: if (glyph_props & HB_OT_LAYOUT_GLYPH_PROPS_MARK) return match_properties_mark(...)
 	if props&glyphPropsMark != 0 {
-		return ctx.MatchPropertiesMark(info, props)
+		return ctx.matchPropertiesMark(info, props, lookupProps)
 	}
 
 	return true
@@ -423,16 +414,23 @@ func (ctx *OTApplyContext) CheckGlyphProperty(info *GlyphInfo) bool {
 // MatchPropertiesMark checks mark attachment properties.
 // HarfBuzz equivalent: match_properties_mark() in hb-ot-layout-gsubgpos.hh:806-824
 func (ctx *OTApplyContext) MatchPropertiesMark(info *GlyphInfo, glyphProps uint16) bool {
-	matchProps := ctx.LookupFlag
+	return ctx.matchPropertiesMark(info, glyphProps, ctx.LookupFlag)
+}
+
+func (ctx *OTApplyContext) matchPropertiesMark(info *GlyphInfo, glyphProps, matchProps uint16) bool {
 
 	// Check mark filtering set
 	// HarfBuzz: if (match_props & LookupFlag::UseMarkFilteringSet)
 	//             return gdef_accel.mark_set_covers(match_props >> 16, info->codepoint)
 	if matchProps&LookupFlagUseMarkFilteringSet != 0 {
-		if ctx.GDEF != nil && ctx.MarkFilteringSet >= 0 {
+		if ctx.GDEF == nil {
+			// An empty GDEF covers no glyph.
+			return false
+		}
+		if ctx.MarkFilteringSet >= 0 {
 			return ctx.GDEF.IsInMarkGlyphSet(info.GlyphID, ctx.MarkFilteringSet)
 		}
-		return true // No GDEF, allow all marks
+		return true
 	}
 
 	// Check mark attachment type (high byte of lookup flags)
@@ -440,11 +438,13 @@ func (ctx *OTApplyContext) MatchPropertiesMark(info *GlyphInfo, glyphProps uint1
 	//             return (match_props & LookupFlag::MarkAttachmentType) == (glyph_props & LookupFlag::MarkAttachmentType)
 	const lookupFlagMarkAttachmentType uint16 = 0xFF00
 	if matchProps&lookupFlagMarkAttachmentType != 0 {
-		// Get mark attachment class from GDEF
+		// The mark attachment class comes from GDEF; without GDEF the
+		// glyph props carry none (class 0), which matches no type.
+		var markAttachClass uint16
 		if ctx.GDEF != nil {
-			markAttachClass := uint16(ctx.GDEF.GetMarkAttachClass(info.GlyphID)) << 8
-			return (matchProps & lookupFlagMarkAttachmentType) == markAttachClass
+			markAttachClass = uint16(ctx.GDEF.GetMarkAttachClass(info.GlyphID)) << 8
 		}
+		return (matchProps & lookupFlagMarkAttachmentType) == markAttachClass
 	}
 
 	return true
@@ -466,42 +466,6 @@ func (ctx *OTApplyContext) ShouldSkipGlyph(index int) bool {
 
 	// If skip is SKIP_MAYBE and match is not NO, we should process the glyph
 	return false
-}
-
-// ShouldSkipContextGlyph returns true if the glyph should be skipped during context matching.
-// HarfBuzz equivalent: uses iter_context which is initialized with context_match=true
-// This means the mask is NOT checked (mask = -1 in HarfBuzz).
-// HarfBuzz: hb-ot-layout-gsubgpos.hh:781 - iter_context.init(this, true)
-//
-// HarfBuzz match() logic (hb-ot-layout-gsubgpos.hh:562-578):
-//
-//	if (skip == SKIP_YES) return SKIP;
-//	if (match == MATCH_YES || (match == MATCH_MAYBE && skip == SKIP_NO)) return MATCH;
-//	if (skip == SKIP_NO) return NOT_MATCH;
-//	return SKIP;  // SKIP_MAYBE with non-YES match -> SKIP
-func (ctx *OTApplyContext) ShouldSkipContextGlyph(index int) bool {
-	skip := ctx.MaySkip(index, true) // contextMatch=true
-	if skip == SkipYes {
-		return true
-	}
-
-	match := ctx.MayMatch(index, true) // contextMatch=true - ignores mask!
-
-	// HarfBuzz: A glyph matches (should NOT be skipped) only if:
-	// - match == MATCH_YES, OR
-	// - match == MATCH_MAYBE AND skip == SKIP_NO
-	// Otherwise, skip it (default ignorables with SKIP_MAYBE get skipped)
-	if match == MatchYes || (match == MatchMaybe && skip == SkipNo) {
-		return false // MATCH - don't skip
-	}
-
-	// skip == SKIP_NO -> NOT_MATCH (don't skip, but will cause mismatch)
-	// skip == SKIP_MAYBE -> SKIP (skip this glyph)
-	if skip == SkipNo {
-		return false // NOT_MATCH - don't skip, let caller handle mismatch
-	}
-
-	return true // SKIP - skip this glyph (default ignorable)
 }
 
 // --- Glyph Properties ---
@@ -694,391 +658,12 @@ func (ctx *OTApplyContext) ReplaceGlyphs(newGlyphs []GlyphID) {
 	ctx.Buffer.Idx++
 }
 
-// DeleteGlyph deletes the current glyph by skipping it without output.
-// HarfBuzz equivalent: replace_glyphs(1, 0, NULL)
-//
-// In the output buffer pattern, deletion means:
-// - Consume 1 input glyph (idx++)
-// - Produce 0 output glyphs (no outputGlyph call)
+// DeleteGlyph deletes the current glyph: its cluster is merged into a
+// neighbor, then the input glyph is skipped without output.
+// HarfBuzz equivalent: c->buffer->delete_glyph () in
+// OT/Layout/GSUB/Sequence.hh:74-91 (multiple substitution with count 0)
 func (ctx *OTApplyContext) DeleteGlyph() {
-	// Skip input glyph without outputting
-	// HarfBuzz: idx += 1, out_len += 0
-	ctx.Buffer.Idx++
-}
-
-// LigatePositions replaces glyphs at specific positions with a ligature.
-// HarfBuzz equivalent: ligate_input() in hb-ot-layout-gsubgpos.hh:1450-1563
-func (ctx *OTApplyContext) LigatePositions(ligGlyph GlyphID, positions []int) {
-	count := len(positions)
-	if count == 0 {
-		return
-	}
-
-	if count == 1 {
-		// Special-case to make it in-place and not consider this
-		// as a "ligated" substitution.
-		// HarfBuzz: c->replace_glyph (ligGlyph)
-		ctx.ReplaceGlyph(ligGlyph)
-		return
-	}
-
-	// 1. Merge clusters for all positions (HarfBuzz line 1460)
-	firstPos := positions[0]
-	lastPos := positions[count-1]
-	ctx.Buffer.MergeClusters(firstPos, lastPos+1)
-
-	// 2. Determine ligature type (HarfBuzz lines 1494-1503)
-	// - If a base and one or more marks ligate, consider that as a base, NOT ligature
-	// - If all components are marks, this is a mark ligature
-	isBaseLigature := ctx.Buffer.Info[positions[0]].IsBaseGlyph()
-	isMarkLigature := ctx.Buffer.Info[positions[0]].IsMark()
-	for i := 1; i < count; i++ {
-		if !ctx.Buffer.Info[positions[i]].IsMark() {
-			isBaseLigature = false
-			isMarkLigature = false
-			break
-		}
-	}
-	isLigature := !isBaseLigature && !isMarkLigature
-
-	// 3. Determine class and allocate lig_id (HarfBuzz lines 1505-1506)
-	var klass int
-	var ligID uint8
-	if isLigature {
-		klass = int(GlyphPropsLigature)
-		ligID = ctx.Buffer.AllocateLigID()
-	}
-
-	// 4. Get tracking info for component counting (HarfBuzz lines 1507-1509)
-	lastLigID := ctx.Buffer.Info[ctx.Buffer.Idx].GetLigID()
-	lastNumComponents := ctx.Buffer.Info[ctx.Buffer.Idx].GetLigNumComps()
-	componentsSoFar := lastNumComponents
-
-	// 5. Set lig_props for the ligature glyph (HarfBuzz lines 1511-1518)
-	if isLigature {
-		// Total component count is the sum of all components
-		totalComponentCount := 0
-		for i := 0; i < count; i++ {
-			totalComponentCount += ctx.Buffer.Info[positions[i]].GetLigNumComps()
-		}
-		ctx.Buffer.Info[ctx.Buffer.Idx].SetLigPropsForLigature(ligID, totalComponentCount)
-	}
-
-	// 6. Replace first glyph with ligature (HarfBuzz line 1519)
-	ctx.ReplaceGlyphWithLigature(ligGlyph, klass)
-
-	// 7. Loop over remaining component positions (HarfBuzz lines 1521-1544)
-	for i := 1; i < count; i++ {
-		// Copy marks between components
-		for ctx.Buffer.Idx < positions[i] {
-			if isLigature {
-				// Update lig_props for marks (HarfBuzz lines 1525-1533)
-				thisComp := ctx.Buffer.Info[ctx.Buffer.Idx].GetLigComp()
-				if thisComp == 0 {
-					thisComp = uint8(lastNumComponents)
-				}
-				newLigComp := componentsSoFar - lastNumComponents + min(int(thisComp), lastNumComponents)
-				ctx.Buffer.Info[ctx.Buffer.Idx].SetLigPropsForMark(ligID, newLigComp)
-			}
-			ctx.Buffer.nextGlyph()
-		}
-
-		// Update tracking (HarfBuzz lines 1538-1540)
-		lastLigID = ctx.Buffer.Info[ctx.Buffer.Idx].GetLigID()
-		lastNumComponents = ctx.Buffer.Info[ctx.Buffer.Idx].GetLigNumComps()
-		componentsSoFar += lastNumComponents
-
-		// Skip the component position (delete it) (HarfBuzz line 1543)
-		ctx.Buffer.Idx++
-	}
-
-	// 8. Re-adjust components for marks following (HarfBuzz lines 1546-1561)
-	if !isMarkLigature && lastLigID != 0 {
-		for i := ctx.Buffer.Idx; i < len(ctx.Buffer.Info); i++ {
-			if lastLigID != ctx.Buffer.Info[i].GetLigID() {
-				break
-			}
-			thisComp := ctx.Buffer.Info[i].GetLigComp()
-			if thisComp == 0 {
-				break
-			}
-			newLigComp := componentsSoFar - lastNumComponents + min(int(thisComp), lastNumComponents)
-			ctx.Buffer.Info[i].SetLigPropsForMark(ligID, newLigComp)
-		}
-	}
-
-	_ = lastLigID // Avoid unused variable warning
-}
-
-// --- Navigation ---
-
-// NextGlyph finds the next glyph that should not be skipped.
-// HarfBuzz equivalent: skipping_iterator_t::next() with iter_input (context_match=false)
-// The mask IS checked here.
-func (ctx *OTApplyContext) NextGlyph(startIndex int) int {
-	for i := startIndex + 1; i < len(ctx.Buffer.Info); i++ {
-		if !ctx.ShouldSkipGlyph(i) {
-			return i
-		}
-	}
-	return -1
-}
-
-// NextInputMatch finds the next input glyph that matches, implementing HarfBuzz's
-// 3-way match logic for input (non-context) matching.
-// HarfBuzz equivalent: match_input() using iter_input with context_match=false.
-//
-// This is like NextContextMatch but with contextMatch=false, which means:
-//   - ZWNJ is NOT automatically skipped (respects auto_zwnj)
-//   - Mask IS checked (lookup_mask, not -1)
-//   - Hidden default ignorables (CGJ) that have been unhidden ARE skipped via SkipMaybe
-//
-// The 3-way logic:
-//
-//	SKIP_YES                        → skip (continue to next)
-//	SKIP_NO  + match                → MATCH (return position)
-//	SKIP_NO  + no match             → NOT_MATCH (return -1, rule fails)
-//	SKIP_MAYBE + match              → MATCH (return position)
-//	SKIP_MAYBE + no match           → SKIP (continue to next)
-func (ctx *OTApplyContext) NextInputMatch(startIndex int, matchFn ContextMatchFunc) int {
-	for i := startIndex + 1; i < len(ctx.Buffer.Info); i++ {
-		skip := ctx.MaySkip(i, false) // contextMatch=false for input
-		if skip == SkipYes {
-			continue
-		}
-
-		// Check may_match: mask and per_syllable
-		info := &ctx.Buffer.Info[i]
-		match := ctx.MayMatch(i, false) // contextMatch=false, checks mask
-		if match == MatchNo {
-			if skip == SkipNo {
-				return -1 // NOT_MATCH
-			}
-			// SkipMaybe → SKIP
-			continue
-		}
-
-		matched := matchFn(info)
-		if matched {
-			return i // MATCH
-		}
-
-		if skip == SkipNo {
-			return -1 // NOT_MATCH: non-skippable glyph doesn't match → rule fails
-		}
-
-		// skip == SkipMaybe && !matched → SKIP: continue searching
-	}
-	return -1
-}
-
-// PrevGlyph finds the previous glyph that should not be skipped,
-// implementing HarfBuzz's 3-way match logic from skipping_iterator_t::prev().
-// HarfBuzz equivalent: skipping_iterator_t::prev() with iter_input (context_match=false)
-//
-// Unlike the simplified ShouldSkipGlyph, this properly handles the case where
-// a default ignorable (SkipMaybe) has no explicit match (MatchMaybe) → SKIP.
-// This is critical for GPOS lookups like CursivePos that need to skip over
-// default ignorable glyphs (.notdef from ZWNJ/CGJ) between real glyphs.
-func (ctx *OTApplyContext) PrevGlyph(startIndex int) int {
-	for i := startIndex - 1; i >= 0; i-- {
-		skip := ctx.MaySkip(i, false)
-		if skip == SkipYes {
-			continue
-		}
-
-		match := ctx.MayMatch(i, false)
-
-		// HarfBuzz match() logic:
-		//   MATCH_YES → MATCH
-		//   MATCH_MAYBE + SKIP_NO → MATCH
-		//   MATCH_MAYBE + SKIP_MAYBE → SKIP (default ignorable, skip over)
-		//   MATCH_NO + SKIP_NO → NOT_MATCH (fail)
-		//   MATCH_NO → skip
-		if match == MatchYes || (match == MatchMaybe && skip == SkipNo) {
-			return i // MATCH
-		}
-		if match == MatchNo && skip == SkipNo {
-			return -1 // NOT_MATCH
-		}
-		// Otherwise (SkipMaybe + MatchMaybe, or SkipMaybe + MatchNo): SKIP
-	}
-	return -1
-}
-
-// ContextMatchFunc is a callback that checks whether a glyph matches at a given position.
-// It is used by NextContextMatch/PrevContextMatch to implement the 3-way match logic
-// from HarfBuzz's skipping_iterator_t::match().
-// Returns true if the glyph matches the expected value.
-type ContextMatchFunc func(info *GlyphInfo) bool
-
-// NextContextGlyph finds the next non-skippable glyph for context matching.
-// This simplified version does NOT implement the 3-way match logic.
-// For proper HarfBuzz-compatible context matching, use NextContextMatch instead.
-func (ctx *OTApplyContext) NextContextGlyph(startIndex int) int {
-	for i := startIndex + 1; i < len(ctx.Buffer.Info); i++ {
-		skip := ctx.MaySkip(i, true) // contextMatch=true
-		if skip == SkipYes {
-			continue
-		}
-		if skip == SkipNo || skip == SkipMaybe {
-			return i
-		}
-	}
-	return -1
-}
-
-// PrevContextGlyph finds the previous non-skippable glyph for context matching.
-// This simplified version does NOT implement the 3-way match logic.
-// For proper HarfBuzz-compatible context matching, use PrevContextMatch instead.
-func (ctx *OTApplyContext) PrevContextGlyph(startIndex int) int {
-	for i := startIndex - 1; i >= 0; i-- {
-		skip := ctx.MaySkip(i, true) // contextMatch=true
-		if skip == SkipYes {
-			continue
-		}
-		if skip == SkipNo || skip == SkipMaybe {
-			return i
-		}
-	}
-	return -1
-}
-
-// NextContextMatch finds the next context glyph that matches, implementing HarfBuzz's
-// 3-way match logic (hb-ot-layout-gsubgpos.hh:562-578):
-//
-//	SKIP_YES                        → skip (continue to next)
-//	SKIP_NO  + match                → MATCH (return position)
-//	SKIP_NO  + no match             → NOT_MATCH (return -1, rule fails)
-//	SKIP_MAYBE + match              → MATCH (return position)
-//	SKIP_MAYBE + no match           → SKIP (continue to next)
-//
-// This is critical for default ignorables like ZWJ: they have SKIP_MAYBE and if
-// they don't match the expected class/coverage, they should be skipped over, not
-// cause the entire rule to fail.
-func (ctx *OTApplyContext) NextContextMatch(startIndex int, matchFn ContextMatchFunc) int {
-	for i := startIndex + 1; i < len(ctx.Buffer.Info); i++ {
-		skip := ctx.MaySkip(i, true) // contextMatch=true
-		if skip == SkipYes {
-			continue
-		}
-
-		// Check may_match: mask (always passes for context: mask=0xFFFFFFFF) and per_syllable
-		// HarfBuzz: may_match() checks (info.mask & mask) and (per_syllable && syllable && syllable != info.syllable())
-		info := &ctx.Buffer.Info[i]
-		mayMatch := true
-		if ctx.PerSyllable && ctx.MatchSyllable != 0 && info.Syllable != ctx.MatchSyllable {
-			mayMatch = false
-		}
-
-		if !mayMatch {
-			// may_match returned MATCH_NO
-			if skip == SkipNo {
-				return -1 // NOT_MATCH
-			}
-			// skip == SkipMaybe → SKIP
-			continue
-		}
-
-		matched := matchFn(info)
-
-		if matched {
-			return i // MATCH
-		}
-
-		if skip == SkipNo {
-			return -1 // NOT_MATCH: non-skippable glyph doesn't match → rule fails
-		}
-
-		// skip == SkipMaybe && !matched → SKIP: continue searching
-	}
-	return -1
-}
-
-// PrevContextMatch finds the previous context glyph that matches, with 3-way match logic.
-// See NextContextMatch for detailed documentation.
-func (ctx *OTApplyContext) PrevContextMatch(startIndex int, matchFn ContextMatchFunc) int {
-	// HarfBuzz: backtrack matching uses out_info (output buffer) when have_output is true.
-	// This is critical because earlier substitutions change the backtrack context.
-	// HarfBuzz: prev() in skipping_iterator_t uses out_info for backtrack.
-	// HarfBuzz reference: hb-ot-layout-gsubgpos.hh:1569-1601 (match_backtrack)
-	if ctx.Buffer.HaveOutput() {
-		// Use output buffer for backtrack matching
-		backtrackLen := ctx.Buffer.BacktrackLen()
-		// startIndex is relative to input buffer; convert to backtrack position
-		// When have_output, positions before Idx map to outInfo positions
-		pos := backtrackLen
-		if startIndex < ctx.Buffer.Idx {
-			pos = startIndex
-		}
-		for i := pos - 1; i >= 0; i-- {
-			info := ctx.Buffer.BacktrackInfo(i)
-			if info == nil {
-				return -1
-			}
-			skip := ctx.MaySkipInfo(info, true) // contextMatch=true
-			if skip == SkipYes {
-				continue
-			}
-
-			mayMatch := true
-			if ctx.PerSyllable && ctx.MatchSyllable != 0 && info.Syllable != ctx.MatchSyllable {
-				mayMatch = false
-			}
-
-			if !mayMatch {
-				if skip == SkipNo {
-					return -1
-				}
-				continue
-			}
-
-			matched := matchFn(info)
-			if matched {
-				return i
-			}
-			if skip == SkipNo {
-				return -1
-			}
-		}
-		return -1
-	}
-
-	// No output buffer — use input buffer directly
-	for i := startIndex - 1; i >= 0; i-- {
-		skip := ctx.MaySkip(i, true) // contextMatch=true
-		if skip == SkipYes {
-			continue
-		}
-
-		// Check may_match: per_syllable check
-		// HarfBuzz: may_match() checks (per_syllable && syllable && syllable != info.syllable())
-		info := &ctx.Buffer.Info[i]
-		mayMatch := true
-		if ctx.PerSyllable && ctx.MatchSyllable != 0 && info.Syllable != ctx.MatchSyllable {
-			mayMatch = false
-		}
-
-		if !mayMatch {
-			if skip == SkipNo {
-				return -1 // NOT_MATCH
-			}
-			continue // SKIP
-		}
-
-		matched := matchFn(info)
-
-		if matched {
-			return i // MATCH
-		}
-
-		if skip == SkipNo {
-			return -1 // NOT_MATCH
-		}
-
-		// skip == SkipMaybe && !matched → SKIP
-	}
-	return -1
+	ctx.Buffer.deleteGlyph()
 }
 
 // --- Utility Methods ---
@@ -1108,6 +693,18 @@ func (ctx *OTApplyContext) MergeClusters(start, end int) {
 }
 
 // --- GPOS-specific ---
+
+// applyValue adds a ValueRecord to the position at index and reports
+// whether the record holds a nonzero value that applies.
+// HarfBuzz equivalent: OT/Layout/GPOS/ValueFormat.hh:109-180
+// (ValueFormat::apply_value, ret); textshape does not apply Device
+// tables, they count as in HarfBuzz without ppem and variations.
+func (ctx *OTApplyContext) applyValue(index int, vr *ValueRecord) bool {
+	ctx.AdjustPosition(index, vr)
+	horizontal := !ctx.Direction.IsVertical()
+	return vr.XPlacement != 0 || vr.YPlacement != 0 ||
+		(horizontal && vr.XAdvance != 0) || (!horizontal && vr.YAdvance != 0)
+}
 
 // AdjustPosition adjusts the position at the given index with a ValueRecord.
 // HarfBuzz equivalent: applies ValueRecord values directly to position.

@@ -47,6 +47,11 @@ type GlyphInfo struct {
 	// Each feature has a unique mask bit. Lookups only apply to glyphs
 	// where (glyph.mask & lookup.mask) != 0.
 
+	// Flags holds the glyph flags of the shaping result.
+	// HarfBuzz equivalent: hb_glyph_info_get_glyph_flags() (hb-buffer.h:171),
+	// the HB_GLYPH_FLAG_DEFINED bits of hb_glyph_info_t.mask
+	Flags GlyphFlags
+
 	// GlyphProps holds glyph properties for GSUB/GPOS processing.
 	// HarfBuzz equivalent: glyph_props() in hb-ot-layout.hh
 	// Flags:
@@ -258,6 +263,21 @@ const (
 	BufferFlagRemoveDefaultIgnorables
 	// BufferFlagDoNotInsertDottedCircle prevents dotted circle insertion for invalid sequences.
 	BufferFlagDoNotInsertDottedCircle
+	// BufferFlagVerify makes Shape check its result: clusters monotone,
+	// shaping the parts between safe-to-break (and, with
+	// BufferFlagProduceUnsafeToConcat, safe-to-concat) positions gives
+	// the same result. A failure is reported in Buffer.VerifyError, the
+	// buffer then holds the reconstructed result.
+	// HarfBuzz equivalent: HB_BUFFER_FLAG_VERIFY
+	BufferFlagVerify
+	// BufferFlagProduceUnsafeToConcat makes the shaper produce
+	// GlyphFlagUnsafeToConcat.
+	// HarfBuzz equivalent: HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT
+	BufferFlagProduceUnsafeToConcat
+	// BufferFlagProduceSafeToInsertTatweel makes the shaper produce
+	// GlyphFlagSafeToInsertTatweel.
+	// HarfBuzz equivalent: HB_BUFFER_FLAG_PRODUCE_SAFE_TO_INSERT_TATWEEL
+	BufferFlagProduceSafeToInsertTatweel
 )
 
 // Buffer holds a sequence of glyphs being shaped.
@@ -302,6 +322,12 @@ type Buffer struct {
 
 	Flags BufferFlags
 
+	// VerifyError is set by Shape when BufferFlagVerify is set and the
+	// verification failed, otherwise nil.
+	// HarfBuzz equivalent: the false return of hb_shape_full() plus the
+	// buffer_verify_error() message (hb-buffer-verify.cc:36-58)
+	VerifyError error
+
 	// Script and Language for shaping (optional, can be auto-detected)
 	Script   Tag
 	Language Tag
@@ -317,6 +343,11 @@ type Buffer struct {
 	RandomState uint32
 
 	haveOutput bool
+
+	// shaped is set once Shape has turned the characters into glyphs.
+	// HarfBuzz equivalent: content_type HB_BUFFER_CONTENT_TYPE_GLYPHS
+	// (vs. _UNICODE) in hb-buffer.hh
+	shaped bool
 
 	// Serial counter for ligature IDs
 	// HarfBuzz: hb_buffer_t::serial (hb-buffer.hh line 109)
@@ -426,6 +457,7 @@ func (b *Buffer) Len() int {
 func (b *Buffer) Clear() {
 	b.Info = b.Info[:0]
 	b.Pos = b.Pos[:0]
+	b.shaped = false
 }
 
 // Reset clears the buffer and resets all properties to defaults.
@@ -448,6 +480,8 @@ func (b *Buffer) Reset() {
 	b.RandomState = 1
 	b.ClusterLevel = 0
 	b.NotFoundVSGlyph = -1
+	b.VerifyError = nil
+	b.shaped = false
 }
 
 // Reverse reverses the order of glyphs in the buffer.
@@ -485,89 +519,6 @@ func (b *Buffer) AllocateLigID() uint8 {
 		return b.AllocateLigID()
 	}
 	return ligID
-}
-
-// MergeClusters merges clusters in the range [start, end).
-// All glyphs in the range are assigned the minimum cluster value found in the range.
-// HarfBuzz equivalent: hb_buffer_t::merge_clusters_impl() in hb-buffer.cc:547-582
-func (b *Buffer) MergeClusters(start, end int) {
-	if end-start < 2 {
-		return
-	}
-	if start < 0 || end > len(b.Info) {
-		return
-	}
-
-	// HarfBuzz: merge_clusters_impl() in hb-buffer.cc:550-554
-	// If cluster level is NOT monotone (level 2 or 3), skip actual merging.
-	// HB_BUFFER_CLUSTER_LEVEL_IS_MONOTONE = level 0 or 1
-	if b.ClusterLevel != 0 && b.ClusterLevel != 1 {
-		return
-	}
-
-	// Find minimum cluster in range
-	minCluster := b.Info[start].Cluster
-	for i := start + 1; i < end; i++ {
-		if b.Info[i].Cluster < minCluster {
-			minCluster = b.Info[i].Cluster
-		}
-	}
-
-	// Extend end: If the last glyph in range has a different cluster than the minimum,
-	// extend the range to include following glyphs with the same cluster.
-	// HarfBuzz: hb-buffer.cc:565-568
-	if minCluster != b.Info[end-1].Cluster {
-		for end < len(b.Info) && b.Info[end-1].Cluster == b.Info[end].Cluster {
-			end++
-		}
-	}
-
-	// Set all glyphs in extended range to the minimum cluster
-	for i := start; i < end; i++ {
-		b.Info[i].Cluster = minCluster
-	}
-}
-
-// mergeClustersSlice merges cluster values in a range of GlyphInfo.
-// HarfBuzz equivalent: hb_buffer_t::merge_clusters_impl() in hb-buffer.cc:547-582
-// Finds the minimum cluster in [start, end), extends the range to include
-// adjacent glyphs with the same cluster values, then sets all to the minimum.
-func mergeClustersSlice(info []GlyphInfo, start, end int) {
-	if end-start < 2 {
-		return
-	}
-	if start < 0 || end > len(info) {
-		return
-	}
-
-	// Find minimum cluster in range
-	minCluster := info[start].Cluster
-	for i := start + 1; i < end; i++ {
-		if info[i].Cluster < minCluster {
-			minCluster = info[i].Cluster
-		}
-	}
-
-	// Extend end: include following glyphs with the same cluster as the last glyph
-	// HarfBuzz: hb-buffer.cc:567-568
-	if minCluster != info[end-1].Cluster {
-		for end < len(info) && info[end-1].Cluster == info[end].Cluster {
-			end++
-		}
-	}
-
-	// Extend start: include preceding glyphs with the same cluster as the first glyph
-	// HarfBuzz: hb-buffer.cc:571-573
-	if minCluster != info[start].Cluster {
-		for start > 0 && info[start-1].Cluster == info[start].Cluster {
-			start--
-		}
-	}
-
-	// Set all glyphs in extended range to the minimum cluster
-	for i := start; i < end; i++ {
-		info[i].Cluster = minCluster
-	}
 }
 
 // isContinuation checks if a codepoint is a grapheme continuation character.
@@ -640,30 +591,21 @@ func formClusters(buf *Buffer) {
 		}
 	}
 
-	// Second pass: merge or mark clusters for grapheme groups (base + continuations)
-	// HarfBuzz: hb-ot-shape.cc:583-588
-	// IS_GRAPHEMES (level 0,3): merge marks into base cluster
-	// !IS_GRAPHEMES (level 1,2): just mark unsafe_to_break, keep marks separate
-	isGraphemes := buf.ClusterLevel == 0 || buf.ClusterLevel == 3
+	// Second pass: merge the grapheme groups (base + continuations)
+	// HarfBuzz: hb-ot-shape.cc:577-584, foreach_grapheme with
+	// merge_grapheme_clusters: merged at the grapheme levels 0 and 3,
+	// marked unsafe to break at the levels 1 and 2
 	start := 0
 	for i := 1; i < n; i++ {
 		if isCont[i] {
 			continue
 		}
 		// This is a new base - process the previous grapheme
-		if i > start+1 {
-			if isGraphemes {
-				buf.MergeClusters(start, i)
-			}
-		}
+		buf.mergeGraphemeClusters(start, i)
 		start = i
 	}
 	// Process the last grapheme
-	if n > start+1 {
-		if isGraphemes {
-			buf.MergeClusters(start, n)
-		}
-	}
+	buf.mergeGraphemeClusters(start, n)
 }
 
 // GuessSegmentProperties guesses direction, script, and language from buffer content.
@@ -791,11 +733,20 @@ func (b *Buffer) outputGlyph(glyphID GlyphID) {
 	b.outLen++
 }
 
-// replaceGlyphs replaces numIn input glyphs with numOut output glyphs.
-// HarfBuzz equivalent: hb_buffer_t::replace_glyphs() in hb-buffer.hh:319-327
+// replaceGlyphs replaces numIn input glyphs with numOut output glyphs,
+// whose clusters are merged first.
+// HarfBuzz equivalent: hb_buffer_t::replace_glyphs() in hb-buffer.hh:303-326
 func (b *Buffer) replaceGlyphs(numIn, numOut int, codepoints []Codepoint) {
+	b.MergeClusters(b.Idx, b.Idx+numIn)
+
+	var orig GlyphInfo
+	if b.Idx < len(b.Info) {
+		orig = b.Info[b.Idx]
+	} else {
+		orig = b.outInfo[b.outLen-1] // prev()
+	}
 	for i := 0; i < numOut; i++ {
-		info := b.Info[b.Idx]
+		info := orig
 		info.Codepoint = codepoints[i]
 		info.GlyphID = 0
 		b.outInfo = append(b.outInfo, info)
@@ -867,11 +818,12 @@ func (b *Buffer) deleteGlyphsInplace(filter func(*GlyphInfo) bool) {
 			if j > 0 {
 				// Merge cluster backward.
 				if cluster < b.Info[j-1].Cluster {
-					mask := b.Info[i].Mask
+					// HarfBuzz: set_cluster (info[k - 1], cluster, mask)
+					// hands over the glyph flags of the deleted glyph only.
+					flags := b.Info[i].Flags
 					oldCluster := b.Info[j-1].Cluster
 					for k := j; k > 0 && b.Info[k-1].Cluster == oldCluster; k-- {
-						b.Info[k-1].Cluster = cluster
-						b.Info[k-1].Mask = mask
+						setCluster(&b.Info[k-1], cluster, flags)
 					}
 				}
 				continue
@@ -998,10 +950,10 @@ func (b *Buffer) moveTo(i int) bool {
 // ReorderMarksCallback is a function that performs script-specific mark reordering.
 // HarfBuzz equivalent: hb_ot_shaper_t::reorder_marks callback
 // Parameters:
-//   - info: The slice of glyph info to reorder
+//   - buf: The buffer, the marks are in buf.Info
 //   - start: Start index of the mark sequence
 //   - end: End index of the mark sequence (exclusive)
-type ReorderMarksCallback func(info []GlyphInfo, start, end int)
+type ReorderMarksCallback func(buf *Buffer, start, end int)
 
 // HasArabicFallbackPlan returns true if the shaper has an Arabic fallback plan.
 // Used for debugging and testing.
@@ -1553,9 +1505,31 @@ func (s *Shaper) Math() *Math {
 // HarfBuzz equivalent: hb_shape() -> hb_shape_full() -> hb_ot_shape_internal()
 // in hb-shape.cc and hb-ot-shape.cc
 func (s *Shaper) Shape(buf *Buffer, features []Feature) {
+	// HarfBuzz equivalent: hb-shape.cc:129-169 (hb_shape_full): with
+	// HB_BUFFER_FLAG_VERIFY the unshaped buffer is kept and the result
+	// verified against it.
+	buf.VerifyError = nil
+	if buf.Flags&BufferFlagVerify == 0 || buf.Len() == 0 {
+		s.shapeFull(buf, features)
+		return
+	}
+	// hb-shape sets the segment properties before hb_shape_full, the
+	// copy carries them (hb_buffer_append overlays the properties).
+	buf.GuessSegmentProperties()
+	textBuffer := newSimilarBuffer(buf)
+	textBuffer.appendFrom(buf, 0, buf.Len())
+	s.shapeFull(buf, features)
+	buf.VerifyError = s.verifyBuffer(buf, textBuffer, features)
+}
+
+// shapeFull shapes buf without verification.
+func (s *Shaper) shapeFull(buf *Buffer, features []Feature) {
 	if buf.Len() == 0 {
 		return
 	}
+	// HarfBuzz: content_type becomes HB_BUFFER_CONTENT_TYPE_GLYPHS
+	// (hb-ot-shape.cc, hb_ot_substitute_default)
+	buf.shaped = true
 
 	// HarfBuzz: Default features (common_features[], horizontal_features[]) are ALWAYS
 	// added first, then user features are appended AFTER. compile() merges duplicates
@@ -1683,6 +1657,9 @@ func (s *Shaper) Shape(buf *Buffer, features []Feature) {
 	// Step 4: Handle default ignorables (after all shaping)
 	// HarfBuzz: hb-ot-shape.cc:828-851 (hb_ot_hide_default_ignorables)
 	s.hideDefaultIgnorables(buf)
+
+	// HarfBuzz equivalent: hb-ot-shape.cc:1199 (hb_propagate_flags)
+	propagateFlags(buf)
 
 	// HarfBuzz equivalent: hb-ot-shape.cc:1201 (hb_ot_shape_internal)
 	buf.Direction = targetDirection
@@ -1981,10 +1958,8 @@ func (s *Shaper) shapeDefault(buf *Buffer, features []Feature) {
 
 	// Default shaper uses LATE mode for zero width marks
 	// HarfBuzz: HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_LATE in _hb_ot_shaper_default
-	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate)
-	if !buf.Direction.IsVertical() {
-		s.applyKernTableFallback(buf, features) // Fallback if no GPOS kern (horizontal only)
-	}
+	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate, true)
+	s.applyKernTableFallback(buf, features) // Fallback if no GPOS kern
 
 	// Reverse buffer for RTL display (HarfBuzz: hb-ot-shape.cc:1106-1107)
 	if buf.Direction == DirectionRTL {
@@ -2026,7 +2001,7 @@ func (s *Shaper) shapeHebrew(buf *Buffer, features []Feature) {
 	s.setBaseAdvances(buf)
 	// Hebrew uses LATE mode for zero width marks
 	// HarfBuzz: HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_LATE in _hb_ot_shaper_hebrew
-	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate)
+	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate, true)
 	s.applyKernTableFallback(buf, features)
 
 	// Reverse buffer for RTL display
@@ -2079,7 +2054,7 @@ func (s *Shaper) shapeQaag(buf *Buffer, features []Feature) {
 
 	// Qaag uses ZeroWidthMarksNone - don't zero mark advances
 	// HarfBuzz: HB_OT_SHAPE_ZERO_WIDTH_MARKS_NONE
-	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksNone)
+	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksNone, false)
 
 	// NO fallback kern - Qaag has FallbackPosition = false
 	// HarfBuzz: fallback_position = false
@@ -2217,7 +2192,9 @@ func (s *Shaper) shapeArabic(buf *Buffer, features []Feature) {
 	s.mapCodepointsToGlyphs(buf)
 
 	// Step 0.7: Apply automatic fractions (works with Arabic-Indic digits too)
-	s.applyAutomaticFractions(buf)
+	if s.gsub != nil {
+		s.applyAutomaticFractions(buf, features, s.gsub.FindVariationsIndex(s.normalizedCoordsI))
+	}
 
 	// NOTE: Buffer stays in LOGICAL order here!
 	// HarfBuzz's hb_ensure_native_direction() does NOT reverse for Arabic RTL
@@ -2244,7 +2221,7 @@ func (s *Shaper) shapeArabic(buf *Buffer, features []Feature) {
 	// Step 3: Apply GPOS features
 	// Arabic shaper uses LATE zero width marks (HarfBuzz: HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_LATE)
 	_, gposFeatures := s.categorizeFeatures(features)
-	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate)
+	s.applyGPOSWithZeroWidthMarks(buf, gposFeatures, ZeroWidthMarksByGDEFLate, true)
 	s.applyKernTableFallback(buf, features) // Fallback if no GPOS kern
 
 	// Step 4: Reverse for RTL display output
@@ -2840,8 +2817,10 @@ func (s *Shaper) applyGSUB(buf *Buffer, features []Feature) {
 	// HarfBuzz: locl is in common_features[] and applied via script/language LangSys
 	s.gsub.ApplyFeatureToBufferLangSysOnly(TagLocl, buf, s.gdef, MaskGlobal, s.font, variationsIndex)
 
-	// Apply automatic fractions before other features
-	s.applyAutomaticFractions(buf)
+	// Automatic fractions. HarfBuzz applies their lookups in the same
+	// GSUB stage as the other features, here they run in a pass of
+	// their own before the other features.
+	s.applyAutomaticFractions(buf, features, variationsIndex)
 
 	// First, apply required features from the script/language system
 	s.applyRequiredGSUBFeaturesToBufferWithVariations(buf, variationsIndex)
@@ -2853,184 +2832,6 @@ func (s *Shaper) applyGSUB(buf *Buffer, features []Feature) {
 	nextBit := uint(8) // Start after positional mask bits (1-7)
 	for _, tag := range uniqueFeatureTags(features) {
 		nextBit = applyFeatureWithMergedMask(tag, features, nextBit, buf, s.gsub, s.gdef, s.font)
-	}
-}
-
-// applyAutomaticFractions applies automatic fraction formatting.
-// When a FRACTION SLASH (U+2044) is found, the 'frac' feature is applied.
-// The 'frac' feature in fonts typically uses chained context substitution
-// to apply 'numr' to digits before and 'dnom' to digits after the slash.
-func (s *Shaper) applyAutomaticFractions(buf *Buffer) {
-	if s.gsub == nil {
-		return
-	}
-
-	// Check if there's a FRACTION SLASH in the buffer
-	const fractionSlash = 0x2044
-	slashIndex := -1
-	for i, info := range buf.Info {
-		if info.Codepoint == fractionSlash {
-			slashIndex = i
-			break
-		}
-	}
-
-	if slashIndex == -1 {
-		return
-	}
-
-	// Check if font has frac or (numr and dnom) features
-	numrTag := MakeTag('n', 'u', 'm', 'r')
-	dnomTag := MakeTag('d', 'n', 'o', 'm')
-	fracTag := MakeTag('f', 'r', 'a', 'c')
-
-	featureList, err := s.gsub.ParseFeatureList()
-	if err != nil {
-		return
-	}
-
-	hasNumr := featureList.FindFeature(numrTag) != nil
-	hasDnom := featureList.FindFeature(dnomTag) != nil
-	hasFrac := featureList.FindFeature(fracTag) != nil
-
-	// HarfBuzz requires frac OR (numr AND dnom) to enable automatic fractions
-	if !hasFrac && !(hasNumr && hasDnom) {
-		return
-	}
-
-	// Find fraction boundaries (digits before and after slash)
-	// Following HarfBuzz: hb-ot-shape.cc lines 715-747
-	start := slashIndex
-	end := slashIndex + 1
-
-	// Find digits before the slash
-	for start > 0 && isDigit(buf.Info[start-1].Codepoint) {
-		start--
-	}
-
-	// Find digits after the slash
-	for end < len(buf.Info) && isDigit(buf.Info[end].Codepoint) {
-		end++
-	}
-
-	// Must have digits on both sides
-	if start == slashIndex || end == slashIndex+1 {
-		return
-	}
-
-	glyphs := buf.GlyphIDs()
-
-	// Apply 'numr' to digits before the slash (and 'frac' if available)
-	if hasNumr {
-		preGlyphs := make([]GlyphID, slashIndex-start)
-		copy(preGlyphs, glyphs[start:slashIndex])
-		preGlyphs = s.gsub.ApplyFeatureWithGDEF(numrTag, preGlyphs, s.gdef, s.font)
-		if hasFrac {
-			preGlyphs = s.gsub.ApplyFeatureWithGDEF(fracTag, preGlyphs, s.gdef, s.font)
-		}
-		copy(glyphs[start:slashIndex], preGlyphs)
-	}
-
-	// Apply 'frac' to the fraction slash
-	if hasFrac {
-		slashGlyph := []GlyphID{glyphs[slashIndex]}
-		slashGlyph = s.gsub.ApplyFeatureWithGDEF(fracTag, slashGlyph, s.gdef, s.font)
-		glyphs[slashIndex] = slashGlyph[0]
-	}
-
-	// Apply 'dnom' to digits after the slash (and 'frac' if available)
-	if hasDnom {
-		postGlyphs := make([]GlyphID, end-slashIndex-1)
-		copy(postGlyphs, glyphs[slashIndex+1:end])
-		postGlyphs = s.gsub.ApplyFeatureWithGDEF(dnomTag, postGlyphs, s.gdef, s.font)
-		if hasFrac {
-			postGlyphs = s.gsub.ApplyFeatureWithGDEF(fracTag, postGlyphs, s.gdef, s.font)
-		}
-		copy(glyphs[slashIndex+1:end], postGlyphs)
-	}
-
-	// Update buffer with transformed glyphs
-	for i, glyph := range glyphs {
-		if i < len(buf.Info) {
-			buf.Info[i].GlyphID = glyph
-		}
-	}
-}
-
-// isDigit returns true if the codepoint is a digit (0-9 or Arabic-Indic digits).
-func isDigit(cp Codepoint) bool {
-	// ASCII digits 0-9
-	if cp >= 0x0030 && cp <= 0x0039 {
-		return true
-	}
-	// Arabic-Indic digits U+0660-U+0669
-	if cp >= 0x0660 && cp <= 0x0669 {
-		return true
-	}
-	// Extended Arabic-Indic digits U+06F0-U+06F9
-	if cp >= 0x06F0 && cp <= 0x06F9 {
-		return true
-	}
-	return false
-}
-
-// applyFeatureToDigitsBefore applies the 'numr' feature to consecutive digits before position.
-func (s *Shaper) applyFeatureToDigitsBefore(buf *Buffer, pos int) {
-	numrTag := MakeTag('n', 'u', 'm', 'r')
-
-	// Find the start of the digit sequence
-	start := pos - 1
-	for start >= 0 && isDigit(buf.Info[start].Codepoint) {
-		start--
-	}
-	start++ // Move back to first digit
-
-	if start >= pos {
-		return // No digits before
-	}
-
-	// Extract glyphs for this range
-	glyphs := make([]GlyphID, pos-start)
-	for i := start; i < pos; i++ {
-		glyphs[i-start] = buf.Info[i].GlyphID
-	}
-
-	// Apply numr feature
-	newGlyphs := s.gsub.ApplyFeatureWithGDEF(numrTag, glyphs, s.gdef, s.font)
-
-	// Update buffer with transformed glyphs
-	for i, glyph := range newGlyphs {
-		buf.Info[start+i].GlyphID = glyph
-	}
-}
-
-// applyFeatureToDigitsAfter applies the 'dnom' feature to consecutive digits after position.
-func (s *Shaper) applyFeatureToDigitsAfter(buf *Buffer, pos int) {
-	dnomTag := MakeTag('d', 'n', 'o', 'm')
-
-	// Find the end of the digit sequence
-	start := pos + 1
-	end := start
-	for end < len(buf.Info) && isDigit(buf.Info[end].Codepoint) {
-		end++
-	}
-
-	if start >= end {
-		return // No digits after
-	}
-
-	// Extract glyphs for this range
-	glyphs := make([]GlyphID, end-start)
-	for i := start; i < end; i++ {
-		glyphs[i-start] = buf.Info[i].GlyphID
-	}
-
-	// Apply dnom feature
-	newGlyphs := s.gsub.ApplyFeatureWithGDEF(dnomTag, glyphs, s.gdef, s.font)
-
-	// Update buffer with transformed glyphs
-	for i, glyph := range newGlyphs {
-		buf.Info[start+i].GlyphID = glyph
 	}
 }
 
@@ -3139,10 +2940,11 @@ func (s *Shaper) updateBufferFromGlyphsWithCodepoints(buf *Buffer, glyphs []Glyp
 	}
 }
 
-// applyGPOS applies GPOS features to the buffer.
+// applyGPOS applies GPOS features to the buffer, for the shapers without
+// zero width marks and fallback positioning (Indic, Khmer, Myanmar, USE).
 // HarfBuzz equivalent: hb_ot_position() in hb-ot-shape.cc:1038-1095
 func (s *Shaper) applyGPOS(buf *Buffer, features []Feature) {
-	s.applyGPOSWithZeroWidthMarks(buf, features, ZeroWidthMarksNone)
+	s.applyGPOSWithZeroWidthMarks(buf, features, ZeroWidthMarksNone, false)
 }
 
 // applyGPOSWithZeroWidthMarks applies GPOS features with zero-width-marks mode.
@@ -3159,7 +2961,9 @@ func (s *Shaper) applyGPOS(buf *Buffer, features []Feature) {
 //  2. zero_mark_widths_by_gdef (LATE mode)
 //  3. hb_ot_zero_width_default_ignorables
 //  4. position_finish_offsets (PropagateAttachmentOffsets)
-func (s *Shaper) applyGPOSWithZeroWidthMarks(buf *Buffer, features []Feature, zeroWidthMarksMode ZeroWidthMarksType) {
+//
+// fallbackPosition is the shaper's fallback_position (hb_ot_shaper_t).
+func (s *Shaper) applyGPOSWithZeroWidthMarks(buf *Buffer, features []Feature, zeroWidthMarksMode ZeroWidthMarksType, fallbackPosition bool) {
 	// HarfBuzz: hb_ot_position_complex() in hb-ot-shape.cc:1032-1095
 	// IMPORTANT: zero_mark_widths_by_gdef is called REGARDLESS of whether GPOS is present!
 	// HarfBuzz checks c->plan->zero_marks which is independent of GPOS features.
@@ -3212,20 +3016,18 @@ func (s *Shaper) applyGPOSWithZeroWidthMarks(buf *Buffer, features []Feature, ze
 	// HarfBuzz: GPOS::position_finish_offsets() in hb-ot-shape.cc:1086
 	PropagateAttachmentOffsets(buf.Pos, buf.Direction)
 
-	// Fallback mark positioning when GPOS is not available
-	// HarfBuzz equivalent: _hb_ot_shape_fallback_mark_position() in hb-ot-shape-fallback.cc
-	// Called after GPOS lookups when the font has no mark positioning tables.
-	//
-	// Only apply fallback positioning for shapers that support it.
-	// Shapers with ZeroWidthMarksNone (like Qaag) typically have fallback_position = false.
-	if s.gpos == nil && zeroWidthMarksMode != ZeroWidthMarksNone {
-		s.fallbackMarkPosition(buf)
-	}
-
 	// Subtract h_origins back (change from GPOS horizontal coordinate system to original)
 	// HarfBuzz: hb-ot-shape.cc:1088-1090
 	if addedHOrigins {
 		s.subtractGlyphHOrigins(buf)
+	}
+
+	// Fallback mark positioning when GPOS is not available
+	// HarfBuzz equivalent: _hb_ot_shape_fallback_mark_position() in
+	// hb-ot-shape.cc:1092-1094, run when plan->fallback_mark_positioning:
+	// no GPOS and the shaper's fallback_position (hb-ot-shape.cc:186-195).
+	if s.gpos == nil && fallbackPosition {
+		s.fallbackMarkPosition(buf)
 	}
 
 	// For vertical text: subtract vertical origins
@@ -3636,81 +3438,6 @@ func scriptAllowsKernFallback(script Tag) bool {
 		return false
 	default:
 		return true
-	}
-}
-
-// applyKernTableFallback applies TrueType kern table kerning.
-// This is used as a fallback when GPOS is not available or has no kern feature.
-// The kerning is applied like HarfBuzz: split evenly between the two glyphs,
-// with the second glyph also getting an x_offset adjustment.
-func (s *Shaper) applyKernTableFallback(buf *Buffer, features []Feature) {
-	if s.kern == nil || !s.kern.HasKerning() {
-		return
-	}
-
-	// Check if script allows kern fallback (Indic/USE scripts use 'dist' instead)
-	if !scriptAllowsKernFallback(buf.Script) {
-		return
-	}
-
-	// Check if kern feature is requested and enabled
-	kernEnabled := false
-	for _, f := range features {
-		if f.Tag == TagKern && f.Value > 0 {
-			kernEnabled = true
-			break
-		}
-	}
-	if !kernEnabled {
-		return
-	}
-
-	// Check if GPOS already has kern feature (don't apply twice)
-	if s.gpos != nil {
-		if featureList, err := s.gpos.ParseFeatureList(); err == nil {
-			if featureList.FindFeature(TagKern) != nil {
-				return // GPOS has kern, don't use fallback
-			}
-		}
-	}
-
-	// Apply kern table kerning like HarfBuzz
-	horizontal := buf.Direction.IsHorizontal()
-	glyphs := buf.GlyphIDs()
-
-	for i := 0; i < len(glyphs)-1; i++ {
-		// Skip marks (simplified check - proper implementation would use GDEF)
-		if buf.Info[i].GlyphClass == GlyphClassMark {
-			continue
-		}
-
-		// Find next non-mark glyph
-		j := i + 1
-		for j < len(glyphs) && buf.Info[j].GlyphClass == GlyphClassMark {
-			j++
-		}
-		if j >= len(glyphs) {
-			break
-		}
-
-		kern := s.kern.KernPair(glyphs[i], glyphs[j])
-		if kern == 0 {
-			continue
-		}
-
-		// Split kern value like HarfBuzz
-		kern1 := kern >> 1
-		kern2 := kern - kern1
-
-		if horizontal {
-			buf.Pos[i].XAdvance += kern1
-			buf.Pos[j].XAdvance += kern2
-			buf.Pos[j].XOffset += kern2
-		} else {
-			buf.Pos[i].YAdvance += kern1
-			buf.Pos[j].YAdvance += kern2
-			buf.Pos[j].YOffset += kern2
-		}
 	}
 }
 
