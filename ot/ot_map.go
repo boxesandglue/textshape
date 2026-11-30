@@ -54,6 +54,11 @@ type OTMap struct {
 	// Global mask applied to all glyphs
 	// HarfBuzz: hb_mask_t global_mask
 	GlobalMask uint32
+
+	// gsubStageEnds[s] is the end of the GSUB lookups of stage s in
+	// GSUBLookups.
+	// HarfBuzz equivalent: hb_ot_map_t::stages[0] (stage_map_t::last_lookup)
+	gsubStageEnds []int
 }
 
 // NewOTMap creates a new empty OT map.
@@ -106,12 +111,31 @@ func (m *OTMap) AddGPOSLookup(index uint16, mask uint32, featureTag Tag) {
 // ApplyGSUB applies all GSUB lookups in the map to the buffer.
 // HarfBuzz equivalent: hb_ot_map_t::apply() with GSUB proxy in hb-ot-layout.cc:2010-2060
 func (m *OTMap) ApplyGSUB(gsub *GSUB, buf *Buffer, font *Font, gdef *GDEF) {
-	if gsub == nil {
-		return
-	}
+	m.applyGSUBStages(gsub, buf, font, gdef, 1, nil)
+}
 
-	for _, lookup := range m.GSUBLookups {
-		gsub.applyLookupWithMap(int(lookup.Index), buf, font, gdef, &lookup)
+// applyGSUBStages applies the GSUB lookups stage by stage for numStages
+// stages and calls pause(stage) after the lookups of each stage, also
+// without GSUB. The last stage takes the lookups left over (a map built
+// with AddGSUBLookup has no stage ends).
+// HarfBuzz equivalent: hb_ot_map_t::apply() in hb-ot-layout.cc:2110-2172,
+// the pause_func of each stage_map_t
+func (m *OTMap) applyGSUBStages(gsub *GSUB, buf *Buffer, font *Font, gdef *GDEF, numStages int, pause func(stage int)) {
+	i := 0
+	for stage := 0; stage < numStages; stage++ {
+		end := len(m.GSUBLookups)
+		if stage < len(m.gsubStageEnds) && stage < numStages-1 {
+			end = m.gsubStageEnds[stage]
+		}
+		if gsub != nil {
+			for ; i < end; i++ {
+				lookup := m.GSUBLookups[i]
+				gsub.applyLookupWithMap(int(lookup.Index), buf, font, gdef, &lookup)
+			}
+		}
+		if pause != nil {
+			pause(stage)
+		}
 	}
 }
 
@@ -324,6 +348,13 @@ func (g *GPOS) applyLookupWithMap(lookupIndex int, buf *Buffer, font *Font, gdef
 	}
 }
 
+// The mask bits CompileMap allocates for non-global and multi-valued
+// features, between the fixed mask bits of textshape.
+const (
+	mapFirstAllocatedBit = 11
+	mapLastAllocatedBit  = 23
+)
+
 // featureInfo is used internally during CompileMap for HarfBuzz-style feature merging.
 // HarfBuzz equivalent: hb_ot_map_builder_t::feature_info_t in hb-ot-map.hh:258-273
 type featureInfo struct {
@@ -335,6 +366,8 @@ type featureInfo struct {
 	perSyllable  bool
 	manualZWJ    bool
 	random       bool
+	stage        int    // GSUB stage, the smallest of the merged features
+	fixedMask    uint32 // Feature.fixedMask
 }
 
 // CompileMap creates an OTMap from feature list and requested features.
@@ -347,6 +380,15 @@ type featureInfo struct {
 // 4. Find lookups in GSUB/GPOS using script/language-specific feature indices
 // 5. Assign masks to lookups
 func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, languageTag Tag) *OTMap {
+	return compileMapWithVariations(gsub, gpos, features, scriptTag, languageTag, VariationsNotFoundIndex, VariationsNotFoundIndex)
+}
+
+// compileMapWithVariations is CompileMap with the FeatureVariations record
+// indices of GSUB and GPOS for the current instance (VariationsNotFoundIndex
+// for none).
+// HarfBuzz equivalent: hb_ot_map_builder_t::compile() with
+// hb_ot_shape_plan_key_t::variations_index (hb-ot-map.cc:183-405)
+func compileMapWithVariations(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, languageTag Tag, gsubVariationsIndex, gposVariationsIndex uint32) *OTMap {
 	m := NewOTMap()
 	m.FeatureMasks = make(map[Tag]featureMaskEntry)
 
@@ -358,7 +400,7 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 		// - IsGlobal() returns true (Start==0, End==FeatureGlobalEnd), or
 		// - Start==0 and End==0 (struct literal without explicit End, treated as global)
 		// HarfBuzz: F_GLOBAL is passed explicitly; we infer it from Start/End.
-		isGlobal := f.IsGlobal() || (f.Start == 0 && f.End == 0)
+		isGlobal := !f.nonGlobal && (f.IsGlobal() || (f.Start == 0 && f.End == 0))
 		infos = append(infos, featureInfo{
 			tag:          f.Tag,
 			seq:          i,
@@ -368,6 +410,8 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 			perSyllable:  f.PerSyllable,
 			manualZWJ:    f.ManualZWJ,
 			random:       f.Random,
+			stage:        f.stage,
+			fixedMask:    f.fixedMask,
 		})
 		if isGlobal {
 			infos[len(infos)-1].defaultValue = f.Value
@@ -407,6 +451,11 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 					}
 					// Inherit default_value from j (earlier entry)
 				}
+				// HarfBuzz: f[j].stage[0] = hb_min (f[j].stage[0], f[i].stage[0])
+				infos[j].stage = min(infos[j].stage, infos[i].stage)
+				if infos[j].fixedMask == 0 {
+					infos[j].fixedMask = infos[i].fixedMask
+				}
 			}
 		}
 		infos = infos[:j+1]
@@ -417,7 +466,13 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 	globalBitShift := uint(31)
 	globalBitMask := uint32(1) << globalBitShift
 	m.GlobalMask = globalBitMask
-	nextBit := uint(1) // Bit 0 is reserved (HB_GLYPH_FLAG_DEFINED), start from 1
+	// HarfBuzz allocates from bit 3 (after the glyph flags) up to the
+	// global bit. textshape keeps the glyph flags in GlyphInfo.Flags but has
+	// fixed mask bits: 1-8 (Arabic positional forms, MaskRphf), 8-10 (Hangul
+	// jamo), 24-26 (kern table, temporary), 27 (maskRtlm), 28-30 (fractions).
+	// The allocated bits live between them.
+	nextBit := uint(mapFirstAllocatedBit)
+	featureMap := NewFeatureMap()
 
 	// Compute mask for each feature
 	type compiledFeature struct {
@@ -438,6 +493,9 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 			// Global feature with value 1: use the global bit
 			// HarfBuzz: hb-ot-map.cc:312-315
 			mask = globalBitMask
+		} else if info.fixedMask != 0 || featureMap.GetMask(info.tag) != MaskGlobal {
+			// The lookups use the feature's fixed mask (see below); no
+			// bits to allocate.
 		} else {
 			// Non-global or multi-valued: allocate dedicated bits
 			// HarfBuzz: hb-ot-map.cc:316-321
@@ -445,7 +503,7 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 			if bitsNeeded > 8 {
 				bitsNeeded = 8 // HB_OT_MAP_MAX_BITS
 			}
-			if nextBit+bitsNeeded >= globalBitShift {
+			if nextBit+bitsNeeded > mapLastAllocatedBit+1 {
 				continue // Not enough bits
 			}
 			mask = (1<<(nextBit+bitsNeeded) - 1) &^ (1<<nextBit - 1)
@@ -460,7 +518,6 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 
 	// Step 4: Collect lookups for compiled features
 	// HarfBuzz: hb-ot-map.cc:332-389
-	featureMap := NewFeatureMap()
 
 	// Helper to get feature indices for a table
 	getFeatureIndices := func(scriptList *ScriptList, scriptTag, languageTag Tag) []uint16 {
@@ -484,23 +541,40 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 			scriptList, _ := gsub.ParseScriptList()
 			featureIndices := getFeatureIndices(scriptList, scriptTag, languageTag)
 
+			// HarfBuzz: lookups are collected stage by stage, sorted and
+			// merged within each stage (hb-ot-map.cc:343-401).
+			numStages := 1
 			for _, cf := range compiled {
-				// Use the compiled mask, but check if FeatureMap has a positional mask override
-				mask := cf.mask
-				if positionalMask := featureMap.GetMask(cf.info.tag); positionalMask != MaskGlobal {
-					mask = positionalMask
-				}
+				numStages = max(numStages, cf.info.stage+1)
+			}
+			for stage := 0; stage < numStages; stage++ {
+				first := len(m.GSUBLookups)
+				for _, cf := range compiled {
+					if cf.info.stage != stage {
+						continue
+					}
+					// Use the compiled mask, but check if FeatureMap has a positional mask override
+					mask := cf.mask
+					if positionalMask := featureMap.GetMask(cf.info.tag); positionalMask != MaskGlobal {
+						mask = positionalMask
+					}
+					if cf.info.fixedMask != 0 && cf.mask != globalBitMask {
+						mask = cf.info.fixedMask
+					}
 
-				var lookups []uint16
-				if featureIndices != nil {
-					lookups = featureList.FindFeatureByIndices(cf.info.tag, featureIndices)
-				} else {
-					lookups = featureList.FindFeature(cf.info.tag)
-				}
+					var lookups []uint16
+					if featureIndices != nil {
+						lookups = featureList.FindFeatureByIndicesWithVariations(cf.info.tag, featureIndices, gsub.featureVariations, gsubVariationsIndex)
+					} else {
+						lookups = featureList.FindFeatureWithVariations(cf.info.tag, gsub.featureVariations, gsubVariationsIndex)
+					}
 
-				for _, lookupIdx := range lookups {
-					m.addGSUBLookupWithFlags(lookupIdx, mask, cf.info.tag, cf.info.perSyllable, !cf.info.manualZWJ)
+					for _, lookupIdx := range lookups {
+						m.addGSUBLookupWithFlags(lookupIdx, mask, cf.info.tag, cf.info.perSyllable, !cf.info.manualZWJ)
+					}
 				}
+				m.GSUBLookups = append(m.GSUBLookups[:first], deduplicateLookups(m.GSUBLookups[first:])...)
+				m.gsubStageEnds = append(m.gsubStageEnds, len(m.GSUBLookups))
 			}
 		}
 	}
@@ -517,9 +591,9 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 
 				var lookups []uint16
 				if featureIndices != nil {
-					lookups = featureList.FindFeatureByIndices(cf.info.tag, featureIndices)
+					lookups = featureList.FindFeatureByIndicesWithVariations(cf.info.tag, featureIndices, gpos.featureVariations, gposVariationsIndex)
 				} else {
-					lookups = featureList.FindFeature(cf.info.tag)
+					lookups = featureList.FindFeatureWithVariations(cf.info.tag, gpos.featureVariations, gposVariationsIndex)
 				}
 
 				for _, lookupIdx := range lookups {
@@ -531,7 +605,6 @@ func CompileMap(gsub *GSUB, gpos *GPOS, features []Feature, scriptTag Tag, langu
 
 	// Sort lookups and merge duplicates
 	// HarfBuzz equivalent: hb-ot-map.cc:362-377
-	m.GSUBLookups = deduplicateLookups(m.GSUBLookups)
 	m.GPOSLookups = deduplicateLookups(m.GPOSLookups)
 
 	return m
@@ -583,4 +656,38 @@ func deduplicateLookups(lookups []LookupMap) []LookupMap {
 	}
 
 	return lookups[:j+1]
+}
+
+// hasFeature reports whether the map has lookups for the feature in GSUB
+// or GPOS, like a non-zero hb_ot_map_t::get_1_mask (which also counts a
+// feature without lookups).
+func (m *OTMap) hasFeature(tag Tag) bool {
+	for _, l := range m.GSUBLookups {
+		if l.FeatureTag == tag {
+			return true
+		}
+	}
+	for _, l := range m.GPOSLookups {
+		if l.FeatureTag == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// setupUserFeatureMasks sets the masks of the user features that apply to
+// a cluster range.
+// HarfBuzz equivalent: hb_ot_shape_setup_masks() in hb-ot-shape.cc:751-772
+func (m *OTMap) setupUserFeatureMasks(buf *Buffer, features []Feature) {
+	for _, f := range features {
+		if f.IsGlobal() || (f.Start == 0 && f.End == 0) {
+			continue
+		}
+		entry, ok := m.FeatureMasks[f.Tag]
+		if !ok || entry.Mask == 0 {
+			// A later global request supersedes earlier ranges for this tag.
+			continue
+		}
+		buf.SetMasksForClusterRange(f.Value<<entry.Shift, entry.Mask, int(f.Start), int(f.End))
+	}
 }

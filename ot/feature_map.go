@@ -37,6 +37,10 @@ const (
 	// HarfBuzz: use_plan->rphf_mask = plan->map.get_1_mask(HB_TAG('r','p','h','f'))
 	MaskRphf uint32 = 1 << 8 // Repha feature (USE shaper)
 
+	// maskRtlm is the mask of 'rtlm', set by rotateChars on the glyphs of
+	// a backward run without a mirrored glyph (hb-ot-shape.cc:655-668).
+	maskRtlm uint32 = 1 << 27
+
 	// Note: Indic feature masks are now generated dynamically in IndicPlan.maskArray
 	// See indic.go: newIndicPlan() and indicFeatures[]
 )

@@ -41,3 +41,5 @@
 ../../testdata/fonts/NotoSansDevanagari-Regular.ttf;;U+0905,U+0949,U+0905,U+094A;
 ../../testdata/fonts/NotoSansDevanagari-Regular.ttf;;U+0905,U+200D,U+0946,U+0020,U+090F,U+2060,U+0945;
 ../../testdata/fonts/NotoSansDevanagari-Regular.ttf;--cluster-level=1;U+0905,U+200C,U+0946,U+0905,U+0946;
+# Devanagari Ra+Halant without a following consonant forms no reph
+../../testdata/fonts/NotoSansDevanagari-Regular.ttf;;U+0930,U+094D,U+0020,U+0930,U+094D,U+2060,U+0907,U+0020,U+0930,U+094D,U+0915;

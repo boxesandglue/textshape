@@ -696,15 +696,7 @@ func (s *Shaper) initialReorderingConsonantSyllable(buf *Buffer, indicInfo []Ind
 	}
 
 	// Step 1: Find base consonant
-	base := s.findBaseConsonant(buf, indicInfo, start, end, config, indicPlan)
-	if base == start && indicInfo[start].Category == ICatRepha {
-		// Repha at start - base is the next consonant
-		for base = start + 1; base < end; base++ {
-			if IsIndicConsonant(indicInfo[base].Category) {
-				break
-			}
-		}
-	}
+	base, hasReph := s.findBaseConsonant(buf, indicInfo, start, end, config, indicPlan)
 
 	// Set base position
 	if base < end {
@@ -716,9 +708,11 @@ func (s *Shaper) initialReorderingConsonantSyllable(buf *Buffer, indicInfo []Ind
 	// HarfBuzz: hb-ot-shaper-indic.cc:626-627
 	s.classifyIndicConsonantPositions(buf, indicInfo, start, end, base, config)
 
-	// Step 3: Handle reph (Ra+H at start) - MUST be before attachMiscMarks!
-	// HarfBuzz: hb-ot-shaper-indic.cc:632-634
-	s.handleReph(buf, indicInfo, start, end, base, config)
+	// Step 3: Handle beginning Ra - MUST be before attachMiscMarks!
+	// HarfBuzz: hb-ot-shaper-indic.cc:639-642
+	if hasReph {
+		indicInfo[start].Position = IPosRaToBeReph
+	}
 
 	// Step 3b: Attach misc marks to previous char (position inheritance)
 	// HarfBuzz: hb-ot-shaper-indic.cc:685-728
@@ -879,68 +873,51 @@ func (s *Shaper) initialReorderingConsonantSyllable(buf *Buffer, indicInfo []Ind
 	}
 }
 
-// findBaseConsonant finds the base consonant in a syllable.
-// HarfBuzz equivalent: initial_reordering_consonant_syllable() in hb-ot-shaper-indic.cc:480-589
-func (s *Shaper) findBaseConsonant(buf *Buffer, indicInfo []IndicInfo, start, end int, config *IndicConfig, indicPlan *IndicPlan) int {
-	// For most scripts, the base is the last consonant that doesn't have a below-form
-	// For Sinhala, special rules apply
-	if config.BasePos == BasePosFirst {
-		// Find first consonant
-		for i := start; i < end; i++ {
-			if IsIndicConsonant(indicInfo[i].Category) && indicInfo[i].Category != ICatRepha {
-				return i
-			}
-		}
-		return end
-	}
+// findBaseConsonant finds the base consonant of a consonant syllable and
+// whether its initial Ra+Halant (or logical Repha) becomes a reph.
+// HarfBuzz equivalent: initial_reordering_consonant_syllable() in
+// hb-ot-shaper-indic.cc:480-596
+func (s *Shaper) findBaseConsonant(buf *Buffer, indicInfo []IndicInfo, start, end int, config *IndicConfig, indicPlan *IndicPlan) (base int, hasReph bool) {
+	base = end
 
-	// Determine limit - skip over reph if present
-	// HarfBuzz: hb-ot-shaper-indic.cc:497-531
+	// -> If the syllable starts with Ra + Halant (in a script that has Reph)
+	//    and has more than one consonant, Ra is excluded from candidates for
+	//    base consonants.
 	limit := start
-	hasReph := false
-
-	if config.RephMode == RephModeLogRepha && indicInfo[start].Category == ICatRepha {
-		// Malayalam dot reph - limit is after the repha
-		limit = start + 1
-		for limit < end && isIndicJoiner(indicInfo[limit].Category) {
-			limit++
-		}
-		hasReph = true
-	} else if indicPlan.maskArray[indicRphf] != 0 &&
-		start+2 < end &&
-		indicInfo[start].Category == ICatRa && indicInfo[start+1].Category == ICatH &&
+	if indicPlan.maskArray[indicRphf] != 0 &&
+		start+3 <= end &&
 		((config.RephMode == RephModeImplicit && !isIndicJoiner(indicInfo[start+2].Category)) ||
 			(config.RephMode == RephModeExplicit && indicInfo[start+2].Category == ICatZWJ)) {
-		// Ra+H at start could form reph - verify with would_substitute
-		// HarfBuzz: hb-ot-shaper-indic.cc:509-516
-		glyphs := []GlyphID{buf.Info[start].GlyphID, buf.Info[start+1].GlyphID}
-		if indicPlan.rphf.wouldSubstitute(glyphs) ||
+		// See if it matches the 'rphf' feature.
+		if indicPlan.rphf.wouldSubstitute([]GlyphID{buf.Info[start].GlyphID, buf.Info[start+1].GlyphID}) ||
 			(config.RephMode == RephModeExplicit &&
 				indicPlan.rphf.wouldSubstitute([]GlyphID{buf.Info[start].GlyphID, buf.Info[start+1].GlyphID, buf.Info[start+2].GlyphID})) {
-			limit = start + 2
-			if config.RephMode == RephModeExplicit {
-				limit = start + 3
-			}
+			limit += 2
 			for limit < end && isIndicJoiner(indicInfo[limit].Category) {
 				limit++
 			}
+			base = start
 			hasReph = true
 		}
+	} else if config.RephMode == RephModeLogRepha && indicInfo[start].Category == ICatRepha {
+		limit++
+		for limit < end && isIndicJoiner(indicInfo[limit].Category) {
+			limit++
+		}
+		base = start
+		hasReph = true
 	}
 
-	// Find base consonant - starting from end, move backwards
-	// HarfBuzz: hb-ot-shaper-indic.cc:533-577
-	base := end
+	// -> starting from the end of the syllable, move backwards
+	i := end
 	seenBelow := false
-
-	for i := end - 1; i >= limit; i-- {
-		cat := indicInfo[i].Category
-
-		if IsIndicConsonant(cat) {
+	for {
+		i--
+		// -> until a consonant is found
+		if IsIndicConsonant(indicInfo[i].Category) {
+			// -> that does not have a below-base or post-base form
+			// (post-base forms have to follow below-base forms),
 			pos := indicInfo[i].Position
-
-			// A consonant that doesn't have a below-base or post-base form
-			// (post-base forms have to follow below-base forms)
 			if pos != IPosBelowC && (pos != IPosPostC || seenBelow) {
 				base = i
 				break
@@ -948,37 +925,29 @@ func (s *Shaper) findBaseConsonant(buf *Buffer, indicInfo []IndicInfo, start, en
 			if pos == IPosBelowC {
 				seenBelow = true
 			}
+			// -> or arrive at the first consonant. The consonant stopped at
+			// will be the base.
 			base = i
 		} else {
-			// A ZWJ after a Halant stops the base search, and requests an explicit half form.
-			// HarfBuzz: hb-ot-shaper-indic.cc:567-575
-			if i > start && cat == ICatZWJ && indicInfo[i-1].Category == ICatH {
+			// A ZWJ after a Halant stops the base search, and requests an
+			// explicit half form. A ZWJ before a Halant requests a subjoined
+			// form instead, and hence search continues.
+			if start < i && indicInfo[i].Category == ICatZWJ && indicInfo[i-1].Category == ICatH {
 				break
 			}
 		}
-	}
-
-	// If we have reph but no other consonant, reph is not formed
-	// HarfBuzz: hb-ot-shaper-indic.cc:580-588
-	if hasReph && base == end {
-		// Find first consonant
-		for i := start; i < end; i++ {
-			if IsIndicConsonant(indicInfo[i].Category) {
-				return i
-			}
+		if i <= limit {
+			break
 		}
 	}
 
-	// If no base found, use first consonant
-	if base == end {
-		for i := start; i < end; i++ {
-			if IsIndicConsonant(indicInfo[i].Category) && indicInfo[i].Category != ICatRepha {
-				return i
-			}
-		}
+	// Only do this for unforced Reph (ie. not for Ra,H,ZWJ).
+	if hasReph && base == start && limit-base <= 2 {
+		// Have no other consonant, so Reph is not formed and Ra becomes base.
+		hasReph = false
 	}
 
-	return base
+	return base, hasReph
 }
 
 // isIndicJoiner returns true if the category is ZWJ or ZWNJ.
@@ -1185,50 +1154,6 @@ func (s *Shaper) stableSortIndicSyllable(buf *Buffer, indicInfo []IndicInfo, sta
 	// The syllable field still contains the original position for tracking.
 
 	return base
-}
-
-// handleReph handles reph formation (Ra+H at start of syllable).
-// HarfBuzz equivalent: initial_reordering_consonant_syllable() in hb-ot-shaper-indic.cc:632-634
-func (s *Shaper) handleReph(buf *Buffer, indicInfo []IndicInfo, start, end, base int, config *IndicConfig) {
-	if start >= end {
-		return
-	}
-
-	// For LOG_REPHA mode (Malayalam), the repha is already encoded as U+0D4E
-	// HarfBuzz: hb-ot-shaper-indic.cc:524-530
-	if config.RephMode == RephModeLogRepha {
-		if indicInfo[start].Category == ICatRepha {
-			indicInfo[start].Position = IPosRaToBeReph
-		}
-		return
-	}
-
-	// Check for Ra+H at start
-	if indicInfo[start].Category != ICatRa {
-		return
-	}
-	if start+1 >= end || indicInfo[start+1].Category != ICatH {
-		return
-	}
-
-	// For explicit reph mode, need ZWJ after halant
-	// HarfBuzz: hb-ot-shaper-indic.cc:506
-	if config.RephMode == RephModeExplicit {
-		if start+2 >= end || indicInfo[start+2].Category != ICatZWJ {
-			return
-		}
-	}
-
-	// For implicit reph mode, there should be no joiner after halant
-	// HarfBuzz: hb-ot-shaper-indic.cc:505
-	if config.RephMode == RephModeImplicit {
-		if start+2 < end && isIndicJoiner(indicInfo[start+2].Category) {
-			return
-		}
-	}
-
-	// Mark Ra as reph
-	indicInfo[start].Position = IPosRaToBeReph
 }
 
 // reorderPreBaseMatras reorders pre-base matras to their correct position.

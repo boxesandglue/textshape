@@ -1,25 +1,29 @@
-// Command gen-use-table generates USE (Universal Shaping Engine) tables from Unicode data.
+// Command gen-use-table generates the USE (Universal Shaping Engine)
+// category table from Unicode data.
 //
-// HarfBuzz equivalent: gen-use-table.py
+// HarfBuzz equivalent: gen-use-table.py (the classification is a port of
+// it, the output a sorted range table instead of packTab arrays).
 //
-// Usage:
+// Usage (from the textshape directory):
 //
-//	go run ./cmd/gen-use-table IndicSyllabicCategory.txt IndicPositionalCategory.txt Scripts.txt Blocks.txt IndicSyllabicCategory-Additional.txt IndicPositionalCategory-Additional.txt > ot/use_table.go
+//	go run ./cmd/gen-use-table \
+//	    cmd/gen-use-table/IndicSyllabicCategory.txt \
+//	    cmd/gen-use-table/IndicPositionalCategory.txt \
+//	    cmd/gen-use-table/ArabicShaping.txt \
+//	    DerivedCoreProperties.txt UnicodeData.txt \
+//	    cmd/gen-use-table/Blocks.txt cmd/gen-use-table/Scripts.txt \
+//	    cmd/gen-use-table/IndicSyllabicCategory-Additional.txt \
+//	    cmd/gen-use-table/IndicPositionalCategory-Additional.txt > ot/use_table.go
 //
-// Download input files from:
+// The files in cmd/gen-use-table are the versions HarfBuzz main used for
+// its table (Unicode 18.0.0). DerivedCoreProperties.txt and UnicodeData.txt
+// are too large to keep here, download the same versions:
 //
-//	https://unicode.org/Public/UCD/latest/ucd/IndicSyllabicCategory.txt
-//	https://unicode.org/Public/UCD/latest/ucd/IndicPositionalCategory.txt
-//	https://unicode.org/Public/UCD/latest/ucd/Scripts.txt
-//	https://unicode.org/Public/UCD/latest/ucd/Blocks.txt
+//	https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
+//	https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt
 //
 // The two -Additional files are Microsoft's USE override data, vendored from
-// HarfBuzz src/ms-use/ (MIT licensed, see ms-use-COPYING). They override the
-// UCD values and add codepoints the UCD does not categorize at all, e.g. the
-// Egyptian Hieroglyphs blocks.
-//
-// HarfBuzz merge semantics: gen-use-table.py:80-108 (Additional files map onto
-// the same data slots as the UCD files and win because they are applied last).
+// HarfBuzz src/ms-use/ (MIT licensed, see ms-use-COPYING).
 package main
 
 import (
@@ -31,16 +35,8 @@ import (
 	"strings"
 )
 
-// useEntry stores USE category information for a codepoint.
-type useEntry struct {
-	syllabic   string
-	positional string
-	script     string
-	block      string
-	codepoint  uint32
-}
-
-// disabledScripts are scripts that have their own shapers (not USE).
+// disabledScripts are the scripts with their own shaper.
+// HarfBuzz equivalent: DISABLED_SCRIPTS in gen-use-table.py
 var disabledScripts = map[string]bool{
 	"Arabic":    true,
 	"Lao":       true,
@@ -49,59 +45,310 @@ var disabledScripts = map[string]bool{
 	"Thai":      true,
 }
 
-// categoryMapping maps IndicSyllabicCategory to USE category.
-var categoryMapping = map[string]string{
-	"Other":                       "O",
-	"Bindu":                       "VM",
-	"Visarga":                     "VM",
-	"Avagraha":                    "O",
-	"Nukta":                       "CM",
-	"Virama":                      "H",
-	"Pure_Killer":                 "V",
-	"Reordering_Killer":           "RK",
-	"Invisible_Stacker":           "IS",
-	"Vowel_Independent":           "B",
-	"Vowel_Dependent":             "V",
-	"Vowel":                       "V",
-	"Consonant_Placeholder":       "GB",
-	"Consonant":                   "B",
-	"Consonant_Dead":              "O",
-	"Consonant_With_Stacker":      "CS",
-	"Consonant_Prefixed":          "R",
-	"Consonant_Preceding_Repha":   "R",
-	"Consonant_Succeeding_Repha":  "F",
-	"Consonant_Subjoined":         "SUB",
-	"Consonant_Medial":            "M",
-	"Consonant_Final":             "F",
-	"Consonant_Head_Letter":       "B",
-	"Consonant_Initial_Postfixed": "M",
-	"Modifying_Letter":            "O",
-	"Tone_Letter":                 "B",
-	"Tone_Mark":                   "VM",
-	"Gemination_Mark":             "CM",
-	"Cantillation_Mark":           "VM",
-	"Register_Shifter":            "VM",
-	"Syllable_Modifier":           "FM",
-	"Consonant_Killer":            "CM",
-	"Non_Joiner":                  "ZWNJ",
-	"Joiner":                      "CGJ",
-	"Number_Joiner":               "HN",
-	"Number":                      "B",
-	"Brahmi_Joining_Number":       "N",
-	"Symbol_Modifier":             "SM",
-	"Hieroglyph":                  "G",
-	"Hieroglyph_Joiner":           "J",
-	"Hieroglyph_Mark_Begin":       "SB",
-	"Hieroglyph_Mark_End":         "SE",
-	"Hieroglyph_Mirror":           "HR",
-	"Hieroglyph_Modifier":         "HM",
-	"Hieroglyph_Segment_Begin":    "SB",
-	"Hieroglyph_Segment_End":      "SE",
+// Indices of the merged properties of a codepoint.
+const (
+	pUISC = iota
+	pUIPC
+	pAJT
+	pUDI
+	pUGC
+	pBlock
+	pScript
+	numProps
+)
+
+var defaults = [numProps]string{"Other", "Not_Applicable", "jt_X", "", "Cn", "No_Block", "Unknown"}
+
+func main() {
+	if len(os.Args) != 10 {
+		fmt.Fprintln(os.Stderr, "usage: gen-use-table IndicSyllabicCategory.txt IndicPositionalCategory.txt ArabicShaping.txt DerivedCoreProperties.txt UnicodeData.txt Blocks.txt Scripts.txt IndicSyllabicCategory-Additional.txt IndicPositionalCategory-Additional.txt")
+		os.Exit(1)
+	}
+	files := os.Args[1:]
+
+	var headers [][]string
+	var unicodeData [9]map[uint32]string
+	for i := range unicodeData {
+		unicodeData[i] = map[uint32]string{}
+	}
+	for i, name := range files {
+		h, err := readFile(name, i, unicodeData[:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		switch {
+		case i == 4:
+		case i >= 7:
+			headers = append(headers, h)
+		default:
+			headers = append(headers, h[:2])
+		}
+	}
+	headers = append(headers, []string{"UnicodeData.txt does not have a header."})
+
+	// Characters that are not in the Unicode Indic files, but that USE
+	// gives a class: the generic bases that isBaseOther lists.
+	for _, u := range []uint32{0x2015, 0x2022, 0x25FB, 0x25FC, 0x25FD, 0x25FE} {
+		unicodeData[pUISC][u] = defaults[pUISC]
+	}
+
+	// Merge data into one map.
+	combined := map[uint32]*[numProps]string{}
+	for i := 0; i < numProps; i++ {
+		for u, v := range unicodeData[i] {
+			if _, ok := combined[u]; !ok {
+				if i >= pUGC && !(i == pUGC && v == "Zs") {
+					continue
+				}
+				d := defaults
+				combined[u] = &d
+			}
+			combined[u][i] = v
+		}
+	}
+	for u, v := range combined {
+		if disabledScripts[v[pScript]] {
+			delete(combined, u)
+		}
+	}
+
+	data := map[uint32]string{}
+	for u, v := range combined {
+		data[u] = mapToUSE(u, v)
+	}
+
+	writeTable(headers, data)
 }
 
-// usePositions maps a USE category to its position suffixes and the
-// Indic_Positional_Category values selecting each suffix.
-// HarfBuzz equivalent: use_positions in gen-use-table.py:334-380
+// readFile reads one UCD file into unicodeData and returns its header
+// lines (the first two, or for the -Additional files all lines up to the
+// first blank one).
+// HarfBuzz equivalent: the file loop of gen-use-table.py
+func readFile(name string, i int, unicodeData []map[uint32]string) ([]string, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var header []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	line := 0
+	inHeader := true
+	for sc.Scan() {
+		text := sc.Text()
+		line++
+		if i != 4 {
+			if i >= 7 {
+				if inHeader {
+					if strings.TrimRight(text, " \t") == "" {
+						inHeader = false
+					} else {
+						header = append(header, strings.TrimRight(text, " \t"))
+					}
+				}
+			} else if line <= 2 {
+				header = append(header, text)
+			}
+		}
+
+		if j := strings.IndexByte(text, '#'); j >= 0 {
+			text = text[:j]
+		}
+		fields := strings.Split(text, ";")
+		if len(fields) == 1 {
+			continue
+		}
+		for k := range fields {
+			fields[k] = strings.TrimSpace(fields[k])
+		}
+
+		uu := strings.Split(fields[0], "..")
+		start, err := strconv.ParseUint(uu[0], 16, 32)
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %v", name, line, err)
+		}
+		end := start
+		if len(uu) > 1 {
+			if end, err = strconv.ParseUint(uu[1], 16, 32); err != nil {
+				return nil, fmt.Errorf("%s:%d: %v", name, line, err)
+			}
+		}
+
+		t := fields[1]
+		if i == 2 || i == 4 {
+			t = fields[2]
+		}
+		switch {
+		case i == 2:
+			t = "jt_" + t
+		case i == 3 && t != "Default_Ignorable_Code_Point":
+			continue
+		case i == 7 && t == "Consonant_Final_Modifier":
+			// TODO: https://github.com/MicrosoftDocs/typography-issues/issues/336
+			t = "Syllable_Modifier"
+		case i == 8 && t == "NA":
+			t = "Not_Applicable"
+		}
+
+		i0 := i
+		if i >= 7 {
+			i0 = i - 7
+		}
+		for u := start; u <= end; u++ {
+			unicodeData[i0][uint32(u)] = t
+		}
+	}
+	return header, sc.Err()
+}
+
+// props are the properties the classification looks at.
+type props struct {
+	U    uint32
+	UISC string
+	UDI  bool
+	UGC  string
+	AJT  string
+}
+
+func in(v string, list ...string) bool {
+	for _, l := range list {
+		if v == l {
+			return true
+		}
+	}
+	return false
+}
+
+// The USE categories, gen-use-table.py:224-320 (is_BASE ... is_Word_Joiner).
+func isBase(p props) bool {
+	return in(p.UISC, "Number", "Consonant", "Consonant_Head_Letter", "Tone_Letter", "Vowel_Independent") ||
+		// TODO: https://github.com/MicrosoftDocs/typography-issues/issues/484
+		in(p.AJT, "jt_C", "jt_D", "jt_L", "jt_R") && p.UISC != "Joiner" ||
+		(p.UGC == "Lo" && in(p.UISC, "Avagraha", "Bindu", "Consonant_Final", "Consonant_Medial",
+			"Consonant_Subjoined", "Vowel", "Vowel_Dependent"))
+}
+func isBaseNum(p props) bool { return p.UISC == "Brahmi_Joining_Number" }
+func isBaseOther(p props) bool {
+	if p.UISC == "Consonant_Placeholder" {
+		return true
+	}
+	switch p.U {
+	case 0x2015, 0x2022, 0x25FB, 0x25FC, 0x25FD, 0x25FE:
+		return true
+	}
+	return false
+}
+func isCGJ(p props) bool {
+	// Also includes VARIATION_SELECTOR and ZWJ
+	return p.UISC == "Joiner" || p.UDI && in(p.UGC, "Mc", "Me", "Mn")
+}
+func isConsFinal(p props) bool {
+	return (p.UISC == "Consonant_Final" && p.UGC != "Lo") || p.UISC == "Consonant_Succeeding_Repha"
+}
+func isConsFinalMod(p props) bool { return p.UISC == "Syllable_Modifier" }
+func isConsMed(p props) bool {
+	// Consonant_Initial_Postfixed is new in Unicode 11; not in the spec.
+	return p.UISC == "Consonant_Medial" && p.UGC != "Lo" || p.UISC == "Consonant_Initial_Postfixed"
+}
+func isConsMod(p props) bool { return in(p.UISC, "Nukta", "Gemination_Mark", "Consonant_Killer") }
+func isConsSub(p props) bool { return p.UISC == "Consonant_Subjoined" && p.UGC != "Lo" }
+func isConsWithStacker(p props) bool {
+	return p.UISC == "Consonant_With_Stacker"
+}
+func isHalant(p props) bool { return p.UISC == "Virama" && !isHalantOrVowelModifier(p) }
+func isHalantOrVowelModifier(p props) bool {
+	// Split off of HALANT
+	return p.U == 0x0DCA
+}
+func isHalantNum(p props) bool        { return p.UISC == "Number_Joiner" }
+func isHieroglyph(p props) bool       { return p.UISC == "Hieroglyph" }
+func isHieroglyphJoiner(p props) bool { return p.UISC == "Hieroglyph_Joiner" }
+func isHieroglyphMirror(p props) bool { return p.UISC == "Hieroglyph_Mirror" }
+func isHieroglyphMod(p props) bool    { return p.UISC == "Hieroglyph_Modifier" }
+func isHieroglyphSegmentBegin(p props) bool {
+	return in(p.UISC, "Hieroglyph_Mark_Begin", "Hieroglyph_Segment_Begin")
+}
+func isHieroglyphSegmentEnd(p props) bool {
+	return in(p.UISC, "Hieroglyph_Mark_End", "Hieroglyph_Segment_End")
+}
+func isInvisibleStacker(p props) bool {
+	// Split off of HALANT
+	return p.UISC == "Invisible_Stacker" && !isSakot(p)
+}
+func isZWNJ(p props) bool { return p.UISC == "Non_Joiner" }
+func isOther(p props) bool {
+	// Also includes BASE_IND and SYM
+	return (p.UGC == "Po" || in(p.UISC, "Consonant_Dead", "Joiner", "Modifying_Letter", "Other")) &&
+		!isBase(p) && !isBaseOther(p) && !isCGJ(p) && !isSpace(p) && !isSymMod(p) && !isWordJoiner(p)
+}
+func isReorderingKiller(p props) bool { return p.UISC == "Reordering_Killer" }
+func isRepha(p props) bool {
+	return in(p.UISC, "Consonant_Preceding_Repha", "Consonant_Prefixed")
+}
+func isSakot(p props) bool {
+	// Split off of HALANT
+	return p.U == 0x1A60
+}
+func isSpace(p props) bool  { return p.UGC == "Zs" && !isBaseOther(p) }
+func isSymMod(p props) bool { return p.UISC == "Symbol_Modifier" }
+func isVowel(p props) bool {
+	return p.UISC == "Pure_Killer" || p.UGC != "Lo" && in(p.UISC, "Vowel", "Vowel_Dependent")
+}
+func isVowelMod(p props) bool {
+	return in(p.UISC, "Tone_Mark", "Cantillation_Mark", "Register_Shifter", "Visarga") ||
+		p.UGC != "Lo" && p.UISC == "Bindu"
+}
+func isWordJoiner(p props) bool {
+	// Also includes Rsv
+	switch p.U {
+	case 0x115F, 0x1160, 0x3164, 0xFFA0, 0x1BCA0, 0x1BCA1, 0x1BCA2, 0x1BCA3:
+		return p.UGC == "Cn"
+	}
+	return (p.UDI && p.UISC == "Other" && !isCGJ(p)) || p.UGC == "Cn"
+}
+
+// useMapping is use_mapping of gen-use-table.py, in its order.
+var useMapping = []struct {
+	name string
+	is   func(props) bool
+}{
+	{"B", isBase},
+	{"N", isBaseNum},
+	{"GB", isBaseOther},
+	{"CGJ", isCGJ},
+	{"F", isConsFinal},
+	{"FM", isConsFinalMod},
+	{"M", isConsMed},
+	{"CM", isConsMod},
+	{"SUB", isConsSub},
+	{"CS", isConsWithStacker},
+	{"H", isHalant},
+	{"HVM", isHalantOrVowelModifier},
+	{"HN", isHalantNum},
+	{"IS", isInvisibleStacker},
+	{"G", isHieroglyph},
+	{"HM", isHieroglyphMod},
+	{"HR", isHieroglyphMirror},
+	{"J", isHieroglyphJoiner},
+	{"SB", isHieroglyphSegmentBegin},
+	{"SE", isHieroglyphSegmentEnd},
+	{"ZWNJ", isZWNJ},
+	{"O", isOther},
+	{"SP", isSpace},
+	{"RK", isReorderingKiller},
+	{"R", isRepha},
+	{"Sk", isSakot},
+	{"SM", isSymMod},
+	{"V", isVowel},
+	{"VM", isVowelMod},
+	{"WJ", isWordJoiner},
+}
+
+// usePositions is use_positions of gen-use-table.py: the position suffix
+// per Indic_Positional_Category. Categories not listed take no suffix.
 var usePositions = map[string][]struct {
 	suffix string
 	uipc   []string
@@ -144,465 +391,149 @@ var usePositions = map[string][]struct {
 	},
 }
 
-// getUSECategory returns the USE category for a syllabic/positional combination.
-// The codepoint is needed for special-case overrides (e.g. SAKOT).
-// HarfBuzz equivalent: map_to_use() in gen-use-table.py:382-421
-func getUSECategory(cp uint32, syllabic, positional string) string {
-	// UIPC overrides, gen-use-table.py:407-409
-	// (harfbuzz#1037 and harfbuzz#1631)
-	switch cp {
-	case 0x11302, 0x11303, 0x114C1:
-		positional = "Top"
+// Categories listed in use_positions with None: no suffix, but positions
+// other than Not_Applicable are allowed.
+var positionsNone = map[string]bool{
+	"H": true, "HM": true, "HR": true, "HVM": true, "IS": true, "B": true, "R": true, "RK": true, "SUB": true,
+}
+
+// mapToUSE resolves the USE category of a codepoint.
+// HarfBuzz equivalent: map_to_use() in gen-use-table.py
+func mapToUSE(u uint32, v *[numProps]string) string {
+	uisc, uipc := v[pUISC], v[pUIPC]
+
+	// Resolve Indic_Syllabic_Category
+
+	// TODO: These don't have UISC assigned in Unicode 13.0.0, but have UIPC
+	if 0x1CE2 <= u && u <= 0x1CE8 {
+		uisc = "Cantillation_Mark"
+	}
+	// Tibetan:
+	// TODO: These don't have UISC assigned in Unicode 13.0.0, but have UIPC
+	if 0x0F18 <= u && u <= 0x0F19 || 0x0F3E <= u && u <= 0x0F3F {
+		uisc = "Vowel_Dependent"
+	}
+	// TODO: U+1CED should only be allowed after some of
+	// the nasalization marks, maybe only for U+1CE9..U+1CF1.
+	if u == 0x1CED {
+		uisc = "Tone_Mark"
 	}
 
-	// U+1A60 TAI THAM SIGN SAKOT is SAKOT, not IS.
-	// See is_SAKOT() and is_INVISIBLE_STACKER() in gen-use-table.py.
-	if cp == 0x1A60 {
-		return "Sk"
-	}
-
-	// U+0DCA SINHALA SIGN AL-LAKUNA is HVM, split off of HALANT.
-	// See is_HALANT_OR_VOWEL_MODIFIER() in gen-use-table.py:247-249.
-	if cp == 0x0DCA {
-		return "HVM"
-	}
-
-	cat := categoryMapping[syllabic]
-	if cat == "" {
-		cat = "O"
-	}
-
-	// Visual_Order_Left vowels are all General_Category Lo, which is_BASE()
-	// in gen-use-table.py classifies as B before the vowel rules apply.
-	// (We do not read UnicodeData.txt, so special-case it here.)
-	if cat == "V" && positional == "Visual_Order_Left" {
-		return "B"
-	}
-
-	if positions, ok := usePositions[cat]; ok {
-		if positional == "" {
-			positional = "Not_Applicable"
+	p := props{U: u, UISC: uisc, UDI: v[pUDI] != "", UGC: v[pUGC], AJT: v[pAJT]}
+	var values []string
+	for _, m := range useMapping {
+		if m.is(p) {
+			values = append(values, m.name)
 		}
+	}
+	if len(values) != 1 {
+		fatalf("%#x %s %v %s %s %v", u, uisc, p.UDI, p.UGC, p.AJT, values)
+	}
+	use := values[0]
+
+	// Resolve Indic_Positional_Category
+
+	// TODO: https://github.com/harfbuzz/harfbuzz/pull/1037
+	//  and https://github.com/harfbuzz/harfbuzz/issues/1631
+	if u == 0x11302 || u == 0x11303 || u == 0x114C1 {
+		uipc = "Top"
+	}
+
+	_, hasPositions := usePositions[use]
+	if !(uipc == "Not_Applicable" || uipc == "Visual_Order_Left" || u == 0x0F7F || hasPositions || positionsNone[use]) {
+		fatalf("%#x %s %s %s %v %s %s", u, uipc, use, uisc, p.UDI, p.UGC, p.AJT)
+	}
+
+	if positions, ok := usePositions[use]; ok {
+		var suffixes []string
 		for _, pos := range positions {
-			for _, uipc := range pos.uipc {
-				if positional == uipc {
-					return cat + pos.suffix
-				}
+			if in(uipc, pos.uipc...) {
+				suffixes = append(suffixes, pos.suffix)
 			}
 		}
+		if len(suffixes) != 1 {
+			fatalf("%#x %s %s %s %v %s %s %v", u, uipc, use, uisc, p.UDI, p.UGC, p.AJT, suffixes)
+		}
+		use += suffixes[0]
 	}
-
-	return cat
+	return use
 }
 
-func main() {
-	if len(os.Args) != 7 {
-		fmt.Fprintln(os.Stderr, "usage: gen-use-table IndicSyllabicCategory.txt IndicPositionalCategory.txt Scripts.txt Blocks.txt IndicSyllabicCategory-Additional.txt IndicPositionalCategory-Additional.txt")
-		os.Exit(1)
-	}
-
-	syllabicData, err := parseUnicodeData(os.Args[1])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing IndicSyllabicCategory.txt: %v\n", err)
-		os.Exit(1)
-	}
-
-	positionalData, err := parseUnicodeData(os.Args[2])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing IndicPositionalCategory.txt: %v\n", err)
-		os.Exit(1)
-	}
-
-	scriptData, err := parseUnicodeData(os.Args[3])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing Scripts.txt: %v\n", err)
-		os.Exit(1)
-	}
-
-	blocks, err := parseBlocks(os.Args[4])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing Blocks.txt: %v\n", err)
-		os.Exit(1)
-	}
-
-	syllabicAdd, err := parseUnicodeData(os.Args[5])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing IndicSyllabicCategory-Additional.txt: %v\n", err)
-		os.Exit(1)
-	}
-
-	positionalAdd, err := parseUnicodeData(os.Args[6])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing IndicPositionalCategory-Additional.txt: %v\n", err)
-		os.Exit(1)
-	}
-
-	// The ms-use override data maps onto the same slots as the UCD files and
-	// wins because it is applied last.
-	// HarfBuzz equivalent: gen-use-table.py:80-108
-	for cp, v := range syllabicAdd {
-		if v == "Consonant_Final_Modifier" {
-			// gen-use-table.py:84-86, MicrosoftDocs/typography-issues#336
-			v = "Syllable_Modifier"
-		}
-		syllabicData[cp] = v
-	}
-	for cp, v := range positionalAdd {
-		if v == "NA" {
-			v = "Not_Applicable"
-		}
-		positionalData[cp] = v
-	}
-
-	// Codepoints with UIPC but no UISC in the UCD, gen-use-table.py:389-397
-	for cp := uint32(0x1CE2); cp <= 0x1CE8; cp++ {
-		syllabicData[cp] = "Cantillation_Mark"
-	}
-	for _, cp := range []uint32{0x0F18, 0x0F19, 0x0F3E, 0x0F3F} {
-		syllabicData[cp] = "Vowel_Dependent"
-	}
-	syllabicData[0x1CED] = "Tone_Mark"
-
-	entries := combineData(syllabicData, positionalData, scriptData, blocks)
-	generateCode(entries, blocks)
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "gen-use-table: "+format+"\n", args...)
+	os.Exit(1)
 }
 
-func parseUnicodeData(filename string) (map[uint32]string, error) {
-	f, err := os.Open(filename)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	data := make(map[uint32]string)
-	scanner := bufio.NewScanner(f)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if idx := strings.Index(line, "#"); idx >= 0 {
-			line = line[:idx]
+// writeTable prints ot/use_table.go: the codepoints that are not O as
+// sorted ranges of equal category, and getUSECategory.
+func writeTable(headers [][]string, data map[uint32]string) {
+	codepoints := make([]uint32, 0, len(data))
+	for u, c := range data {
+		if c != "O" {
+			codepoints = append(codepoints, u)
 		}
-		line = strings.TrimSpace(line)
-		if line == "" {
+	}
+	sort.Slice(codepoints, func(i, j int) bool { return codepoints[i] < codepoints[j] })
+
+	type run struct {
+		start, end uint32
+		cat        string
+	}
+	var runs []run
+	for _, u := range codepoints {
+		c := data[u]
+		if n := len(runs); n > 0 && runs[n-1].end+1 == u && runs[n-1].cat == c {
+			runs[n-1].end = u
 			continue
 		}
-
-		fields := strings.Split(line, ";")
-		if len(fields) < 2 {
-			continue
-		}
-
-		rangePart := strings.TrimSpace(fields[0])
-		value := strings.TrimSpace(fields[1])
-
-		var start, end uint64
-		if strings.Contains(rangePart, "..") {
-			parts := strings.Split(rangePart, "..")
-			start, _ = strconv.ParseUint(parts[0], 16, 32)
-			end, _ = strconv.ParseUint(parts[1], 16, 32)
-		} else {
-			start, _ = strconv.ParseUint(rangePart, 16, 32)
-			end = start
-		}
-
-		for cp := start; cp <= end; cp++ {
-			data[uint32(cp)] = value
-		}
+		runs = append(runs, run{u, u, c})
 	}
 
-	return data, scanner.Err()
-}
-
-func parseBlocks(filename string) (map[uint32]string, error) {
-	f, err := os.Open(filename)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	blocks := make(map[uint32]string)
-	scanner := bufio.NewScanner(f)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if idx := strings.Index(line, "#"); idx >= 0 {
-			line = line[:idx]
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := strings.Split(line, ";")
-		if len(fields) < 2 {
-			continue
-		}
-
-		rangePart := strings.TrimSpace(fields[0])
-		name := strings.TrimSpace(fields[1])
-
-		rangeParts := strings.Split(rangePart, "..")
-		if len(rangeParts) != 2 {
-			continue
-		}
-
-		start, _ := strconv.ParseUint(rangeParts[0], 16, 32)
-		end, _ := strconv.ParseUint(rangeParts[1], 16, 32)
-
-		for cp := start; cp <= end; cp++ {
-			blocks[uint32(cp)] = name
+	w := bufio.NewWriter(os.Stdout)
+	defer w.Flush()
+	fmt.Fprintln(w, "// Code generated by cmd/gen-use-table. DO NOT EDIT.")
+	fmt.Fprintln(w, "//")
+	fmt.Fprintln(w, "// HarfBuzz equivalent: hb-ot-shaper-use-table.hh (gen-use-table.py), from")
+	fmt.Fprintln(w, "// files with these headers:")
+	fmt.Fprintln(w, "//")
+	for _, h := range headers {
+		for _, l := range h {
+			fmt.Fprintf(w, "// %s\n", strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "#")))
 		}
 	}
-
-	return blocks, scanner.Err()
-}
-
-func combineData(syllabicData, positionalData map[uint32]string, scriptData map[uint32]string, blocks map[uint32]string) []useEntry {
-	var entries []useEntry
-
-	for cp, syllabic := range syllabicData {
-		script := scriptData[cp]
-		if disabledScripts[script] {
-			continue
-		}
-
-		positional := positionalData[cp]
-		if positional == "" {
-			positional = "Not_Applicable"
-		}
-
-		block := blocks[cp]
-
-		entries = append(entries, useEntry{
-			codepoint:  cp,
-			syllabic:   syllabic,
-			positional: positional,
-			script:     script,
-			block:      block,
-		})
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "package ot")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "// useCategoryRange is a run of codepoints with the same USE category.")
+	fmt.Fprintln(w, "type useCategoryRange struct {")
+	fmt.Fprintln(w, "\tstart, end Codepoint")
+	fmt.Fprintln(w, "\tcategory   USECategory")
+	fmt.Fprintln(w, "}")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "// useCategoryRanges lists the codepoints whose USE category is not O,")
+	fmt.Fprintln(w, "// sorted.")
+	fmt.Fprintln(w, "var useCategoryRanges = [...]useCategoryRange{")
+	for _, r := range runs {
+		fmt.Fprintf(w, "\t{0x%04X, 0x%04X, USE_%s},\n", r.start, r.end, r.cat)
 	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].codepoint < entries[j].codepoint
-	})
-
-	return entries
-}
-
-func generateCode(entries []useEntry, blocks map[uint32]string) {
-	// Build entry map for quick lookup
-	entryMap := make(map[uint32]useEntry)
-	for _, e := range entries {
-		entryMap[e.codepoint] = e
-	}
-
-	// Find contiguous ranges
-	type rangeInfo struct {
-		name    string
-		varName string
-		start   uint32
-		end     uint32
-	}
-
-	var ranges []rangeInfo
-
-	if len(entries) > 0 {
-		rangeStart := entries[0].codepoint
-		prevCp := entries[0].codepoint
-		prevBlock := entries[0].block
-
-		for i := 1; i <= len(entries); i++ {
-			var cp uint32
-			var block string
-			atEnd := i == len(entries)
-
-			if !atEnd {
-				cp = entries[i].codepoint
-				block = entries[i].block
-			}
-
-			// End current range if gap too large or different block
-			if atEnd || cp-prevCp > 256 || block != prevBlock {
-				if prevCp-rangeStart >= 8 { // Only include ranges with enough entries
-					varName := fmt.Sprintf("useTable%04X", rangeStart)
-					ranges = append(ranges, rangeInfo{
-						start:   rangeStart,
-						end:     prevCp,
-						name:    prevBlock,
-						varName: varName,
-					})
-				}
-
-				if !atEnd {
-					rangeStart = cp
-				}
-			}
-
-			if !atEnd {
-				prevCp = cp
-				prevBlock = block
-			}
-		}
-	}
-
-	// Codepoints that do not make it into any emitted range (isolated
-	// entries, or ranges with fewer than 8 entries) become explicit switch
-	// cases so they are not silently dropped, e.g. U+25CC DOTTED CIRCLE.
-	covered := func(cp uint32) bool {
-		for _, r := range ranges {
-			if cp >= r.start && cp <= r.end {
-				return true
-			}
-		}
-		return false
-	}
-
-	// U+034F and U+2060 are categorized via Default_Ignorable_Code_Point and
-	// General_Category in gen-use-table.py (is_CGJ, is_Word_Joiner); we do not
-	// read those data files, so they are hardcoded here.
-	specials := map[uint32]string{
-		0x034F: "CGJ", // COMBINING GRAPHEME JOINER
-		0x2060: "WJ",  // WORD JOINER
-	}
-	for _, e := range entries {
-		if covered(e.codepoint) {
-			continue
-		}
-		if cat := getUSECategory(e.codepoint, e.syllabic, e.positional); cat != "O" {
-			specials[e.codepoint] = cat
-		}
-	}
-	var specialCps []uint32
-	for cp := range specials {
-		specialCps = append(specialCps, cp)
-	}
-	sort.Slice(specialCps, func(i, j int) bool { return specialCps[i] < specialCps[j] })
-
-	fmt.Print(`// Code generated by cmd/gen-use-table. DO NOT EDIT.
-// Source: IndicSyllabicCategory.txt, IndicPositionalCategory.txt, Scripts.txt, Blocks.txt
-// from https://unicode.org/Public/UCD/latest/ucd/ plus the ms-use override
-// files IndicSyllabicCategory-Additional.txt and
-// IndicPositionalCategory-Additional.txt vendored from HarfBuzz src/ms-use/.
-//
-// HarfBuzz equivalent: hb-ot-shaper-use-table.hh
-
-package ot
-
-// USE table - maps codepoints to USE categories
-//
-// This table is generated from Unicode data files.
-// Scripts with their own shapers (Arabic, Thai, etc.) are excluded.
-
-// getUSECategory returns the USE category for a codepoint.
+	fmt.Fprintln(w, "}")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, `// getUSECategory returns the USE category of a codepoint.
 // HarfBuzz equivalent: hb_use_get_category() in hb-ot-shaper-use-table.hh
 func getUSECategory(cp Codepoint) USECategory {
-	// Special characters and codepoints outside the emitted ranges
-	switch cp {
-`)
-	for _, cp := range specialCps {
-		fmt.Printf("\tcase 0x%04X:\n\t\treturn USE_%s\n", cp, specials[cp])
-	}
-	fmt.Print(`	}
-`)
-
-	// Generate range lookups
-	for _, r := range ranges {
-		fmt.Printf("\tif cp >= 0x%04X && cp <= 0x%04X {\n", r.start, r.end)
-		fmt.Printf("\t\treturn %s[cp-0x%04X]\n", r.varName, r.start)
-		fmt.Println("\t}")
-		fmt.Println()
-	}
-
-	fmt.Println("\treturn USE_O")
-	fmt.Println("}")
-	fmt.Println()
-
-	// Generate tables
-	for _, r := range ranges {
-		size := r.end - r.start + 1
-		fmt.Printf("// %s (U+%04X-U+%04X)\n", r.name, r.start, r.end)
-		fmt.Printf("var %s = [%d]USECategory{\n", r.varName, size)
-
-		for cp := r.start; cp <= r.end; {
-			lineEnd := min(cp+8, r.end+1)
-			fmt.Print("\t")
-
-			for i := cp; i < lineEnd; i++ {
-				if e, ok := entryMap[i]; ok {
-					cat := getUSECategory(i, e.syllabic, e.positional)
-					fmt.Printf("USE_%s", cat)
-				} else {
-					fmt.Print("USE_O")
-				}
-				if i < lineEnd-1 {
-					fmt.Print(", ")
-				}
-			}
-			fmt.Println(",")
-			cp = lineEnd
-		}
-
-		fmt.Println("}")
-		fmt.Println()
-	}
-
-	// Generate isUSEScript function
-	generateIsUSEScript(entries)
-}
-
-func generateIsUSEScript(entries []useEntry) {
-	// Collect all script ranges
-	scriptRanges := make(map[string][][2]uint32)
-
-	for _, e := range entries {
-		if e.script == "" || e.script == "Common" || e.script == "Inherited" {
-			continue
-		}
-
-		script := e.script
-		ranges := scriptRanges[script]
-
-		if len(ranges) == 0 {
-			scriptRanges[script] = [][2]uint32{{e.codepoint, e.codepoint}}
-		} else {
-			last := &ranges[len(ranges)-1]
-			if e.codepoint-last[1] <= 256 {
-				last[1] = e.codepoint
-			} else {
-				scriptRanges[script] = append(ranges, [2]uint32{e.codepoint, e.codepoint})
-			}
+	lo, hi := 0, len(useCategoryRanges)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		r := &useCategoryRanges[mid]
+		switch {
+		case cp < r.start:
+			hi = mid
+		case cp > r.end:
+			lo = mid + 1
+		default:
+			return r.category
 		}
 	}
-
-	fmt.Println(`// isUSEScript returns true if the codepoint belongs to a USE-handled script.
-// These scripts use the Universal Shaping Engine instead of script-specific shapers.
-func isUSEScript(cp Codepoint) bool {`)
-
-	// Sort scripts for consistent output
-	var scripts []string
-	for script := range scriptRanges {
-		scripts = append(scripts, script)
-	}
-	sort.Strings(scripts)
-
-	for _, script := range scripts {
-		ranges := scriptRanges[script]
-		if len(ranges) == 0 {
-			continue
-		}
-
-		fmt.Printf("\t// %s\n", script)
-		for _, r := range ranges {
-			if r[0] == r[1] {
-				fmt.Printf("\tif cp == 0x%04X {\n", r[0])
-			} else {
-				fmt.Printf("\tif cp >= 0x%04X && cp <= 0x%04X {\n", r[0], r[1])
-			}
-			fmt.Println("\t\treturn true")
-			fmt.Println("\t}")
-		}
-	}
-
-	fmt.Println("\treturn false")
-	fmt.Println("}")
+	return USE_O
+}`)
 }

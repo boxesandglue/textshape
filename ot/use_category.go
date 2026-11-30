@@ -60,6 +60,7 @@ const (
 	USE_HM    USECategory = 54 // HIEROGLYPH_MOD
 	USE_HR    USECategory = 55 // HIEROGLYPH_MIRROR
 	USE_RK    USECategory = 56 // REORDERING_KILLER
+	USE_SP    USECategory = 57 // SPACE (independent cluster)
 )
 
 // USESyllableInfo holds syllable information for a glyph.

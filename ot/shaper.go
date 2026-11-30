@@ -2278,15 +2278,16 @@ func (s *Shaper) rotateChars(buf *Buffer, targetDirection Direction) {
 	isBackward := targetDirection == DirectionRTL || targetDirection == DirectionBTT
 	if isBackward {
 		for i := range buf.Info {
-			mirrored, ok := bidiMirrorTable[buf.Info[i].Codepoint]
-			if !ok {
-				continue
-			}
-			if s.cmap != nil {
+			if mirrored, ok := bidiMirrorTable[buf.Info[i].Codepoint]; ok && s.cmap != nil {
 				if gid, found := s.cmap.Lookup(mirrored); found && gid != 0 {
 					buf.Info[i].Codepoint = mirrored
+					continue
 				}
 			}
+			// HarfBuzz: info[i].mask |= rtlm_mask. textshape keeps the
+			// rtlm mask at a fixed bit; shapers with a plan-wide map (USE)
+			// keep it through the mask reset.
+			buf.Info[i].Mask |= maskRtlm
 		}
 	}
 
@@ -2994,7 +2995,7 @@ func (s *Shaper) applyGPOSWithZeroWidthMarks(buf *Buffer, features []Feature, ze
 		// Compile OTMap and apply all GPOS lookups
 		// HarfBuzz equivalent: hb_ot_map_t::apply() in hb-ot-layout.cc:2010-2060
 		// CRITICAL: Pass script/language for script-specific feature selection
-		otMap := CompileMap(nil, s.gpos, features, buf.Script, buf.Language)
+		otMap := compileMapWithVariations(nil, s.gpos, features, buf.Script, buf.Language, VariationsNotFoundIndex, s.gpos.FindVariationsIndex(s.normalizedCoordsI))
 		otMap.ApplyGPOS(s.gpos, buf, s.font, s.gdef)
 	}
 

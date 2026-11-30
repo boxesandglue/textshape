@@ -954,9 +954,6 @@ var flagSuiteKnownFailures = map[string]int{
 
 var flagSuiteKnownFlagFailures = map[string]int{
 	"macos.tests": 5,
-	// HarfBuzz shapes Mongolian with the USE shaper, whose syllables make
-	// ZWNJ unsafe to break; textshape still uses the Arabic shaper.
-	"mongolian-variation-selector.tests": 1,
 }
 
 // TestHarfBuzzFlagTests runs the glyph flag tests generated from

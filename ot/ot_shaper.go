@@ -254,13 +254,6 @@ func SelectShaper(script Tag, direction Direction) *OTShaper {
 		}
 		return DefaultShaper
 
-	// Mongolian and Phags-pa: HarfBuzz uses the USE shaper
-	// (hb-ot-shaper.hh:279, 301); textshape shapes them with the Arabic
-	// shaper until its USE path applies the features in HarfBuzz' stages.
-	case MakeTag('M', 'o', 'n', 'g'), // Mongolian
-		MakeTag('P', 'h', 'a', 'g'): // Phags-pa
-		return ArabicShaper
-
 	// Indic scripts
 	case MakeTag('D', 'e', 'v', 'a'), // Devanagari
 		MakeTag('B', 'e', 'n', 'g'), // Bengali
@@ -348,8 +341,10 @@ func SelectShaper(script Tag, direction Direction) *OTShaper {
 		MakeTag('R', 'o', 'h', 'g'), // Hanifi Rohingya
 		MakeTag('M', 'a', 'n', 'd'), // Mandaic
 		MakeTag('M', 'a', 'n', 'i'), // Manichaean
+		MakeTag('M', 'o', 'n', 'g'), // Mongolian (hb-ot-shaper.hh:279)
 		MakeTag('N', 'k', 'o', ' '), // N'Ko
 		MakeTag('O', 'u', 'g', 'r'), // Old Uyghur
+		MakeTag('P', 'h', 'a', 'g'), // Phags-pa (hb-ot-shaper.hh:301)
 		MakeTag('P', 'h', 'l', 'p'), // Psalter Pahlavi
 		MakeTag('S', 'o', 'g', 'd'): // Sogdian
 		return USEShaper

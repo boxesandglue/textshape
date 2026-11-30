@@ -64,7 +64,6 @@ var (
 		MakeTag('h', 'a', 'l', 'n'), // Halant Forms
 		MakeTag('p', 'r', 'e', 's'), // Pre-base Substitutions
 		MakeTag('p', 's', 't', 's'), // Post-base Substitutions
-		MakeTag('r', 'l', 'i', 'g'), // Required Ligatures (common feature, HarfBuzz common_features[])
 	}
 
 	// Horizontal features - applied after other features (like all scripts)
@@ -111,15 +110,33 @@ func (s *Shaper) shapeUSE(buf *Buffer, features []Feature) {
 	s.normalizeBuffer(buf, NormalizationModeComposedDiacritics)
 	s.composeFilter = nil
 
-	// Step 1.5: Initialize masks
-	buf.ResetMasks(MaskGlobal)
+	// Step 1.5: The plan's map: the features of hb_ot_shape_collect_features
+	// and collect_features_use in their GSUB stages.
+	gsubVariationsIndex, gposVariationsIndex := uint32(VariationsNotFoundIndex), uint32(VariationsNotFoundIndex)
+	if s.gsub != nil {
+		gsubVariationsIndex = s.gsub.FindVariationsIndex(s.normalizedCoordsI)
+	}
+	if s.gpos != nil {
+		gposVariationsIndex = s.gpos.FindVariationsIndex(s.normalizedCoordsI)
+	}
+	m := compileMapWithVariations(s.gsub, s.gpos, useMapFeatures(buf, features), buf.Script, buf.Language, gsubVariationsIndex, gposVariationsIndex)
 
-	// Step 1.6: Setup Arabic-like joining masks
+	// Step 1.6: Masks
+	// HarfBuzz: hb_set_unicode_props sets the global mask, hb_ot_rotate_chars
+	// adds rtlm (kept here), hb_ot_shape_setup_masks (hb-ot-shape.cc:741-773)
+	// adds the fraction masks, the shaper's masks and the user ranges.
+	for i := range buf.Info {
+		buf.Info[i].Mask = m.GlobalMask | buf.Info[i].Mask&maskRtlm
+	}
+	fractions := s.compileFractionPlan(buf, features, gsubVariationsIndex)
+	setupMasksFraction(buf, &fractions)
+
 	// HarfBuzz: setup_masks_use() calling setup_masks_arabic_plan()
 	useArabicJoining := hasArabicJoining(buf.Script)
 	if useArabicJoining {
 		s.setupMasksArabicPlan(buf)
 	}
+	m.setupUserFeatureMasks(buf, features)
 
 	// Step 2: Map codepoints to glyphs
 	s.mapCodepointsToGlyphs(buf)
@@ -133,48 +150,45 @@ func (s *Shaper) shapeUSE(buf *Buffer, features []Feature) {
 	// HarfBuzz: setup_masks_use() -> info.use_category() = data[cp]
 	s.setupUSECategories(buf)
 
-	// Step 4: Find syllables (uses Ragel state machine)
-	// HarfBuzz equivalent: setup_syllables_use() GSUB pause
-	// In HarfBuzz, setup_syllables_use() does: find_syllables + setup_rphf_mask + setup_topographical_masks
-	hasBroken := s.findUSESyllables(buf)
-
-	// HarfBuzz: setup_syllables_use(), hb-ot-shaper-use.cc:313-326
-	unsafeToBreakSyllables(buf)
-
-	// Step 4b: Setup rphf mask (before pre-processing, like HarfBuzz)
-	// HarfBuzz: setup_rphf_mask() called inside setup_syllables_use()
-	s.setupRphfMask(buf)
-
-	// Step 4c: Setup topographical masks (before pre-processing, like HarfBuzz)
-	// HarfBuzz: setup_topographical_masks() called inside setup_syllables_use()
-	if !useArabicJoining {
-		s.setupTopographicalMasks(buf)
+	// Step 4: GSUB, stage by stage with the pauses of collect_features_use
+	// (hb-ot-shaper-use.cc:110-146)
+	rphfFound := m.hasFeature(useRphfFeature)
+	var topographical [4]bool
+	for i, tag := range useTopographicalFeatures {
+		topographical[i] = m.hasFeature(tag)
 	}
-
-	// Step 5: Apply pre-processing features (locl, ccmp, nukt, akhn)
-	// HarfBuzz: F_PER_SYLLABLE
-	s.applyUSEPreProcessingFeatures(buf)
-
-	// Step 8: Apply rphf and record results
-	// HarfBuzz: _hb_clear_substitution_flags -> rphf -> record_rphf_use
-	s.applyRphfUSE(buf)
-
-	// Step 9: Apply pref and record results
-	// HarfBuzz: _hb_clear_substitution_flags -> pref -> record_pref_use
-	s.applyPrefUSE(buf)
-
-	// Step 10: Apply basic features (rkrf, abvf, blwf, half, pstf, vatu, cjct)
-	// HarfBuzz: F_MANUAL_ZWJ | F_PER_SYLLABLE
-	s.applyUSEBasicFeatures(buf)
-
-	// Step 11: Reorder syllables (includes dotted circle insertion)
-	// HarfBuzz equivalent: reorder_use() GSUB pause callback
-	// In HarfBuzz, reorder_use() first inserts dotted circles, then reorders.
-	s.reorderUSE(buf, hasBroken)
-
-	// Step 12: Apply other features + horizontal features
-	// HarfBuzz: topographical features + use_other_features
-	s.applyUSEOtherFeatures(buf)
+	hasBroken := false
+	m.applyGSUBStages(s.gsub, buf, s.font, s.gdef, useGSUBStages, func(stage int) {
+		switch stage {
+		case useStageSetupSyllables:
+			// HarfBuzz: setup_syllables_use(), hb-ot-shaper-use.cc:313-326
+			hasBroken = s.findUSESyllables(buf)
+			unsafeToBreakSyllables(buf)
+			if rphfFound {
+				s.setupRphfMask(buf)
+			}
+			if !useArabicJoining {
+				s.setupTopographicalMasks(buf, topographical)
+			}
+		case useStageClearBeforeRphf, useStageClearBeforePref:
+			// HarfBuzz: _hb_clear_substitution_flags
+			clearSubstitutionFlags(buf)
+		case useStageRecordRphf:
+			if rphfFound {
+				recordRphfUSE(buf)
+			}
+		case useStageRecordPref:
+			recordPrefUSE(buf)
+		case useStageReorder:
+			// HarfBuzz: reorder_use(), dotted circles first
+			s.reorderUSE(buf, hasBroken)
+		}
+	})
+	// The fraction masks are fixed bits; no later pass may see them
+	// (see fractions.go).
+	for i := range buf.Info {
+		buf.Info[i].Mask &^= maskNumr | maskFrac | maskDnom
+	}
 
 	// Step 14: Set base advances
 	s.setBaseAdvances(buf)
@@ -230,25 +244,6 @@ func (s *Shaper) findUSESyllables(buf *Buffer) bool {
 	return hasBroken
 }
 
-// applyUSEPreProcessingFeatures applies pre-processing features.
-// HarfBuzz equivalent: collect_features_use() lines 117-121
-func (s *Shaper) applyUSEPreProcessingFeatures(buf *Buffer) {
-	if s.gsub == nil {
-		return
-	}
-
-	// HarfBuzz: locl, ccmp: F_PER_SYLLABLE; akhn: F_MANUAL_ZWJ | F_PER_SYLLABLE
-	features := []Feature{
-		{Tag: MakeTag('l', 'o', 'c', 'l'), Value: 1, PerSyllable: true},
-		{Tag: MakeTag('c', 'c', 'm', 'p'), Value: 1, PerSyllable: true},
-		{Tag: MakeTag('n', 'u', 'k', 't'), Value: 1, PerSyllable: true},
-		{Tag: MakeTag('a', 'k', 'h', 'n'), Value: 1, PerSyllable: true, ManualZWJ: true},
-	}
-
-	otMap := CompileMap(s.gsub, nil, features, buf.Script, buf.Language)
-	otMap.ApplyGSUB(s.gsub, buf, s.font, s.gdef)
-}
-
 // setupRphfMask sets up masks for rphf (repha) feature.
 // HarfBuzz equivalent: setup_rphf_mask() in hb-ot-shaper-use.cc:213-229
 func (s *Shaper) setupRphfMask(buf *Buffer) {
@@ -280,104 +275,140 @@ func (s *Shaper) setupRphfMask(buf *Buffer) {
 	}
 }
 
-// applyRphfUSE applies rphf and records substituted repha.
-// HarfBuzz equivalent: record_rphf_use() in hb-ot-shaper-use.cc:310-332
-func (s *Shaper) applyRphfUSE(buf *Buffer) {
-	if s.gsub == nil {
-		return
-	}
-
-	// HarfBuzz: _hb_clear_substitution_flags() before rphf
-	clearSubstitutionFlags(buf)
-
-	// HarfBuzz: rphf has F_MANUAL_ZWJ | F_PER_SYLLABLE, applied with rphf_mask
-	features := []Feature{
-		{Tag: useRphfFeature, Value: 1, PerSyllable: true, ManualZWJ: true},
-	}
-	otMap := CompileMap(s.gsub, nil, features, buf.Script, buf.Language)
-	for i := range otMap.GSUBLookups {
-		otMap.GSUBLookups[i].Mask = MaskRphf
-	}
-	otMap.ApplyGSUB(s.gsub, buf, s.font, s.gdef)
-
-	// record_rphf_use: Mark substituted rephas as USE_R
-	n := len(buf.Info)
-	i := 0
-	for i < n {
-		syllable := buf.Info[i].Syllable
-		start := i
-
-		end := i + 1
-		for end < n && buf.Info[end].Syllable == syllable {
+// recordRphfUSE marks a substituted repha as USE(R).
+// HarfBuzz equivalent: record_rphf_use() in hb-ot-shaper-use.cc:328-349
+func recordRphfUSE(buf *Buffer) {
+	for start, n := 0, len(buf.Info); start < n; {
+		end := start + 1
+		for end < n && buf.Info[end].Syllable == buf.Info[start].Syllable {
 			end++
 		}
-
-		for j := start; j < end && (buf.Info[j].Mask&MaskRphf) != 0; j++ {
-			if (buf.Info[j].GlyphProps & GlyphPropsSubstituted) != 0 {
+		for j := start; j < end && buf.Info[j].Mask&MaskRphf != 0; j++ {
+			if buf.Info[j].GlyphProps&GlyphPropsSubstituted != 0 {
 				buf.Info[j].USECategory = uint8(USE_R)
 				break
 			}
 		}
-
-		i = end
+		start = end
 	}
 }
 
-// applyPrefUSE applies pref and records substituted pre-base forms.
-// HarfBuzz equivalent: record_pref_use() in hb-ot-shaper-use.cc:334-352
-func (s *Shaper) applyPrefUSE(buf *Buffer) {
-	if s.gsub == nil {
-		return
-	}
-
-	// HarfBuzz: _hb_clear_substitution_flags() before pref
-	clearSubstitutionFlags(buf)
-
-	// HarfBuzz: pref has F_MANUAL_ZWJ | F_PER_SYLLABLE
-	features := []Feature{
-		{Tag: usePrefFeature, Value: 1, PerSyllable: true, ManualZWJ: true},
-	}
-	otMap := CompileMap(s.gsub, nil, features, buf.Script, buf.Language)
-	otMap.ApplyGSUB(s.gsub, buf, s.font, s.gdef)
-
-	// record_pref_use: Mark substituted pref as VPre
-	n := len(buf.Info)
-	i := 0
-	for i < n {
-		syllable := buf.Info[i].Syllable
-		start := i
-
-		end := i + 1
-		for end < n && buf.Info[end].Syllable == syllable {
+// recordPrefUSE marks a substituted pref as VPre, as they behave the
+// same way.
+// HarfBuzz equivalent: record_pref_use() in hb-ot-shaper-use.cc:351-369
+func recordPrefUSE(buf *Buffer) {
+	for start, n := 0, len(buf.Info); start < n; {
+		end := start + 1
+		for end < n && buf.Info[end].Syllable == buf.Info[start].Syllable {
 			end++
 		}
-
 		for j := start; j < end; j++ {
-			if (buf.Info[j].GlyphProps & GlyphPropsSubstituted) != 0 {
+			if buf.Info[j].GlyphProps&GlyphPropsSubstituted != 0 {
 				buf.Info[j].USECategory = uint8(USE_VPre)
 				break
 			}
 		}
-
-		i = end
+		start = end
 	}
 }
 
-// applyUSEBasicFeatures applies basic shaping features.
-// HarfBuzz equivalent: collect_features_use() lines 131-133
-func (s *Shaper) applyUSEBasicFeatures(buf *Buffer) {
-	if s.gsub == nil {
-		return
+// The GSUB stages of the USE plan: the pauses of hb_ot_shape_collect_features
+// (after rvrn) and collect_features_use, numbered by the stage they end.
+const (
+	useStageRvrn            = iota // pause (nullptr) after rvrn
+	useStageSetupSyllables         // setup_syllables_use
+	useStageClearBeforeRphf        // _hb_clear_substitution_flags
+	useStageRecordRphf             // record_rphf_use
+	useStageClearBeforePref        // _hb_clear_substitution_flags
+	useStageRecordPref             // record_pref_use
+	useStageReorder                // reorder_use
+	useStageClearSyllables         // hb_syllabic_clear_var
+	useStageTopographical          // pause (nullptr) after the topographical features
+	useStageFinal                  // the rest, ended by compile()'s own pause
+	useGSUBStages
+)
+
+// useMapFeatures returns the features of the USE plan with their GSUB
+// stages, in the order HarfBuzz adds them.
+// HarfBuzz equivalent: hb_ot_shape_collect_features() in hb-ot-shape.cc:309-388
+// with collect_features_use() in hb-ot-shaper-use.cc:110-146
+func useMapFeatures(buf *Buffer, userFeatures []Feature) []Feature {
+	var fs []Feature
+	add := func(stage int, f Feature) {
+		f.stage = stage
+		fs = append(fs, f)
+	}
+	global := func(stage int, tag Tag) { add(stage, Feature{Tag: tag, Value: 1}) }
+
+	global(useStageRvrn, MakeTag('r', 'v', 'r', 'n'))
+
+	stage := useStageSetupSyllables
+	switch buf.Direction {
+	case DirectionLTR:
+		global(stage, MakeTag('l', 't', 'r', 'a'))
+		global(stage, MakeTag('l', 't', 'r', 'm'))
+	case DirectionRTL:
+		global(stage, MakeTag('r', 't', 'l', 'a'))
+		add(stage, Feature{Tag: MakeTag('r', 't', 'l', 'm'), Value: 1, nonGlobal: true, fixedMask: maskRtlm})
+	}
+	// Automatic fractions
+	add(stage, Feature{Tag: tagFrac, Value: 1, nonGlobal: true, fixedMask: maskFrac})
+	add(stage, Feature{Tag: tagNumr, Value: 1, nonGlobal: true, fixedMask: maskNumr})
+	add(stage, Feature{Tag: tagDnom, Value: 1, nonGlobal: true, fixedMask: maskDnom})
+	// Random!
+	add(stage, Feature{Tag: MakeTag('r', 'a', 'n', 'd'), Value: otMapMaxValue, Random: true})
+	global(stage, MakeTag('H', 'a', 'r', 'f')) // Considered required.
+	global(stage, MakeTag('H', 'A', 'R', 'F')) // Considered discretionary.
+
+	// "Default glyph pre-processing group"
+	stage = useStageClearBeforeRphf
+	add(stage, Feature{Tag: MakeTag('l', 'o', 'c', 'l'), Value: 1, PerSyllable: true})
+	add(stage, Feature{Tag: MakeTag('c', 'c', 'm', 'p'), Value: 1, PerSyllable: true})
+	add(stage, Feature{Tag: MakeTag('n', 'u', 'k', 't'), Value: 1, PerSyllable: true})
+	add(stage, Feature{Tag: MakeTag('a', 'k', 'h', 'n'), Value: 1, PerSyllable: true, ManualZWJ: true})
+
+	// "Reordering group"
+	add(useStageRecordRphf, Feature{Tag: useRphfFeature, Value: 1, nonGlobal: true, PerSyllable: true, ManualZWJ: true})
+	add(useStageRecordPref, Feature{Tag: usePrefFeature, Value: 1, PerSyllable: true, ManualZWJ: true})
+
+	// "Orthographic unit shaping group"
+	for _, tag := range useBasicFeatures {
+		add(useStageReorder, Feature{Tag: tag, Value: 1, PerSyllable: true, ManualZWJ: true})
 	}
 
-	// HarfBuzz: all basic features have F_MANUAL_ZWJ | F_PER_SYLLABLE
-	features := make([]Feature, len(useBasicFeatures))
-	for i, tag := range useBasicFeatures {
-		features[i] = Feature{Tag: tag, Value: 1, PerSyllable: true, ManualZWJ: true}
+	// "Topographical features"
+	for _, tag := range useTopographicalFeatures {
+		add(useStageTopographical, Feature{Tag: tag, Value: 1, nonGlobal: true})
 	}
 
-	otMap := CompileMap(s.gsub, nil, features, buf.Script, buf.Language)
-	otMap.ApplyGSUB(s.gsub, buf, s.font, s.gdef)
+	// "Standard typographic presentation"
+	stage = useStageFinal
+	for _, tag := range useOtherFeatures {
+		add(stage, Feature{Tag: tag, Value: 1, ManualZWJ: true})
+	}
+	global(stage, MakeTag('B', 'u', 'z', 'z')) // Considered required.
+	global(stage, MakeTag('B', 'U', 'Z', 'Z')) // Considered discretionary.
+	// common_features[] (hb-ot-shape.cc:280-289)
+	for _, tag := range []Tag{MakeTag('a', 'b', 'v', 'm'), MakeTag('b', 'l', 'w', 'm'), MakeTag('c', 'c', 'm', 'p'), MakeTag('l', 'o', 'c', 'l')} {
+		global(stage, tag)
+	}
+	// mark and mkmk are F_GLOBAL_MANUAL_JOINERS
+	add(stage, Feature{Tag: MakeTag('m', 'a', 'r', 'k'), Value: 1, ManualZWJ: true})
+	add(stage, Feature{Tag: MakeTag('m', 'k', 'm', 'k'), Value: 1, ManualZWJ: true})
+	global(stage, MakeTag('r', 'l', 'i', 'g'))
+	if buf.Direction.IsHorizontal() {
+		// horizontal_features[] (hb-ot-shape.cc:292-301)
+		for _, tag := range []Tag{MakeTag('c', 'a', 'l', 't'), MakeTag('c', 'l', 'i', 'g'), MakeTag('c', 'u', 'r', 's'), MakeTag('d', 'i', 's', 't'), MakeTag('k', 'e', 'r', 'n'), MakeTag('l', 'i', 'g', 'a'), MakeTag('r', 'c', 'l', 't')} {
+			global(stage, tag)
+		}
+	} else {
+		add(stage, Feature{Tag: MakeTag('v', 'k', 'r', 'n'), Value: 0})
+		global(stage, MakeTag('v', 'e', 'r', 't'))
+	}
+	for _, f := range userFeatures {
+		add(stage, f)
+	}
+	return fs
 }
 
 // reorderUSE reorders glyphs within syllables.
@@ -507,13 +538,12 @@ var joiningFormToMask = [4]uint32{
 	MaskFina, // JoiningFormFina
 }
 
-func (s *Shaper) setupTopographicalMasks(buf *Buffer) {
+func (s *Shaper) setupTopographicalMasks(buf *Buffer, found [4]bool) {
 	// HarfBuzz uses plan->map.get_1_mask(); a feature the font does not
 	// have gets mask 0. textshape assigns the topographical masks fixed
-	// bits, so look the features up the way CompileMap does.
+	// bits, found says which of the features the map has.
 	var masks [4]uint32
 	var allMasks uint32
-	found := s.useTopographicalFeaturesFound(buf)
 	for i := 0; i < 4; i++ {
 		if found[i] {
 			masks[i] = joiningFormToMask[i]
@@ -592,60 +622,6 @@ func (s *Shaper) setupTopographicalMasks(buf *Buffer) {
 		}
 		start = end
 	}
-}
-
-// useTopographicalFeaturesFound reports for isol, init, medi and fina
-// (in JoiningForm order) whether the font has lookups for them in the
-// script and language of buf, like a non-zero plan->map.get_1_mask().
-func (s *Shaper) useTopographicalFeaturesFound(buf *Buffer) [4]bool {
-	var found [4]bool
-	features := make([]Feature, len(useTopographicalFeatures))
-	for i, tag := range useTopographicalFeatures {
-		features[i] = Feature{Tag: tag, Value: 1}
-	}
-	m := CompileMap(s.gsub, s.gpos, features, buf.Script, buf.Language)
-	mark := func(tag Tag) {
-		for i, t := range useTopographicalFeatures {
-			if t == tag {
-				found[i] = true
-			}
-		}
-	}
-	for _, l := range m.GSUBLookups {
-		mark(l.FeatureTag)
-	}
-	for _, l := range m.GPOSLookups {
-		mark(l.FeatureTag)
-	}
-	return found
-}
-
-// applyUSEOtherFeatures applies post-reordering features including horizontal features.
-// HarfBuzz equivalent: collect_features_use() lines 143-145 + hb_ot_shape_collect_features()
-func (s *Shaper) applyUSEOtherFeatures(buf *Buffer) {
-	if s.gsub == nil {
-		return
-	}
-
-	allFeatures := make([]Feature, 0, len(useTopographicalFeatures)+len(useOtherFeatures)+len(useHorizontalFeatures))
-
-	// Topographical features (isol, init, medi, fina) - no special flags
-	for _, tag := range useTopographicalFeatures {
-		allFeatures = append(allFeatures, Feature{Tag: tag, Value: 1})
-	}
-
-	// Other features (abvs, blws, haln, pres, psts) - F_MANUAL_ZWJ
-	for _, tag := range useOtherFeatures {
-		allFeatures = append(allFeatures, Feature{Tag: tag, Value: 1, ManualZWJ: true})
-	}
-
-	// Horizontal features (calt, clig, liga, rclt) - no special flags
-	for _, tag := range useHorizontalFeatures {
-		allFeatures = append(allFeatures, Feature{Tag: tag, Value: 1})
-	}
-
-	otMap := CompileMap(s.gsub, nil, allFeatures, buf.Script, buf.Language)
-	otMap.ApplyGSUB(s.gsub, buf, s.font, s.gdef)
 }
 
 // getUSEGPOSFeatures returns GPOS features for USE shaping.

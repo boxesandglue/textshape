@@ -32,6 +32,18 @@ type Feature struct {
 	PerSyllable bool // F_PER_SYLLABLE: constrain lookup application to syllable boundaries
 	ManualZWJ   bool // F_MANUAL_ZWJ: disable automatic ZWJ handling (AutoZWJ = !ManualZWJ)
 	Random      bool // F_RANDOM: use random alternate selection (for 'rand' feature)
+
+	// stage is the GSUB stage the feature was added in, the number of
+	// GSUB pauses before it (hb_ot_map_builder_t::current_stage[0]).
+	stage int
+	// nonGlobal marks a feature a shaper adds without F_GLOBAL
+	// (hb_ot_map_builder_t::add_feature); its mask bits are set on the
+	// glyphs that need it.
+	nonGlobal bool
+	// fixedMask, when not 0, is the mask of the feature's lookups instead
+	// of the bits CompileMap allocates (textshape keeps some masks at
+	// fixed bits, e.g. the fraction masks).
+	fixedMask uint32
 }
 
 const (
