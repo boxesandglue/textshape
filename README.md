@@ -14,7 +14,7 @@ textshape is used in [boxes and glue](https://github.com/boxesandglue/boxesandgl
 - **Vertical text**: vmtx, VORG, vertical origins
 - **Synthetic bold/slant**: HarfBuzz-compatible API
 - **Font subsetting**: Reduce fonts to needed glyphs, with variable font instancing
-- **CFF support**: CFF/CFF2 shaping and subsetting with subroutine optimization
+- **CFF support**: CFF and CFF2 outlines, CFF subsetting (name-keyed and CID-keyed) with subroutine optimization
 - **Kern fallback**: Legacy kern table when no GPOS kerning
 
 ## Installation

@@ -2,6 +2,7 @@ package subset
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sort"
 
 	"github.com/boxesandglue/textshape/ot"
@@ -38,11 +39,20 @@ func (p *Plan) Execute() ([]byte, error) {
 		}
 	}
 
-	// Subset CFF if present (OpenType/CFF)
-	if p.source.HasTable(ot.TagCFF) && p.cff != nil {
-		if cffData, err := p.subsetCFF(); err == nil && cffData != nil {
-			builder.AddTable(ot.TagCFF, cffData)
+	// Subset CFF if present (OpenType/CFF). A CFF table that cannot be
+	// parsed or subset fails the whole subset, like in HarfBuzz: without
+	// it the font has no outlines, and text set with it is invisible.
+	// HarfBuzz equivalent: hb_subset_plan_execute_or_fail in
+	// hb-subset.cc:442 (a failing _subset_table returns nullptr)
+	if p.source.HasTable(ot.TagCFF) {
+		if p.cff == nil {
+			return nil, fmt.Errorf("subset: CFF table: %w", p.cffErr)
 		}
+		cffData, err := p.subsetCFF()
+		if err != nil {
+			return nil, fmt.Errorf("subset: CFF table: %w", err)
+		}
+		builder.AddTable(ot.TagCFF, cffData)
 	}
 
 	// Subset cmap

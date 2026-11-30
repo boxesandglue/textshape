@@ -15,6 +15,11 @@ package subset
 //     not matter.
 //   - name, post: the tables of our subset must be byte-identical to
 //     those of HarfBuzz's expected font.
+//   - CFF: the CFF table is dumped with fontTools (charset, FDArray,
+//     FDSelect, Private DICTs, decompiled CharStrings and subroutines) and
+//     compared like the layout tables, also for suites with no_fonttools
+//     (HarfBuzz' run-tests.py compares the ttx dump regardless of it).
+//     It is counted separately, see hbSubsetCFFKnownFailures.
 //   - shape: the subset text is shaped with the source font and with our
 //     subset; glyphs (mapped to new GIDs), clusters and positions must match.
 //     When they differ but our subset shapes like HarfBuzz's expected font,
@@ -52,6 +57,9 @@ import (
 // layout subsetting and the name and post tables.
 var hbSubsetTestFiles = []string{
 	"basics",
+	"cff-full-font",
+	"cff-japanese",
+	"cff.notoserifmyanmar",
 	"collect_name_ids",
 	"glyph_names",
 	"layout",
@@ -109,36 +117,62 @@ var hbSubsetPlanKnownFailures = map[string]int{
 	"layout.gsub3": 1,
 }
 
+// hbSubsetCFFKnownFailures lists the number of cases per suite whose CFF
+// dump differs from the expected font. It is checked like
+// hbSubsetKnownFailures but does not count as a failed case, so the
+// layout baseline of suites with CFF fonts stays as it is.
+//
+// Baseline 2026-11-27 (HarfBuzz b45e6c7): DICTs are copied operator by
+// operator, CID-keyed fonts keep ROS, FDArray, FDSelect and the local
+// subrs per Font DICT; 239 of the 251 CFF tables are byte-identical. The
+// drop-hints profiles differ because FlagNoHinting is ignored for CFF
+// (cff-full-font, cff-japanese). layout.gsub3 "*" misses the cmap 14
+// variation selector glyphs (see hbSubsetPlanKnownFailures), which
+// renumbers the subrs, with and without retain-gids.
+var hbSubsetCFFKnownFailures = map[string]int{
+	"cff-full-font": 6,
+	"cff-japanese":  4,
+	"layout.gsub3":  2,
+}
+
 // hbSubsetLayoutTables are the tables compared in the layout check.
 var hbSubsetLayoutTables = []string{"GDEF", "GSUB", "GPOS"}
 
 // hbSubsetRawTables are the tables compared byte by byte.
 var hbSubsetRawTables = []ot.Tag{ot.TagName, ot.TagPost}
 
-// hbSubsetDumpScript dumps the layout tables of fonts with fontTools.
-// It reads a manifest of "font<TAB>dump" lines.
+// hbSubsetDumpScript dumps tables of fonts with fontTools. It reads a
+// manifest of "font<TAB>dump<TAB>tags" lines, tags comma separated.
+// The layout tables are dumped with glyphs named glyph00000, ... The CFF
+// table is dumped from a second, unrenamed font: it keeps the glyph names
+// of its charset (CIDs for a CID-keyed font), so the charset is part of
+// the comparison without leaking into the layout dumps.
 const hbSubsetDumpScript = `
 import io, sys
 from fontTools.ttLib import TTFont
 from fontTools.misc.xmlWriter import XMLWriter
-TABLES = ("GDEF", "GSUB", "GPOS")
 for line in open(sys.argv[1], encoding="utf-8"):
-    src, dst = line.rstrip("\n").split("\t")
+    src, dst, tags = line.rstrip("\n").split("\t")
     out = io.StringIO()
     try:
         f = TTFont(src)
         n = f["maxp"].numGlyphs
         f.setGlyphOrder(["glyph%05d" % i for i in range(n)])
-        for tag in TABLES:
+        for tag in tags.split(","):
             out.write("=== %s\n" % tag)
             if tag not in f:
                 out.write("absent\n")
                 continue
-            buf = io.BytesIO()
-            w = XMLWriter(buf, newlinestr="\n")
-            f[tag].toXML(w, f)
-            w.close()
-            out.write(buf.getvalue().decode("utf-8"))
+            # A table fontTools cannot read fails only its own section.
+            try:
+                g = TTFont(src) if tag == "CFF " else f
+                buf = io.BytesIO()
+                w = XMLWriter(buf, newlinestr="\n")
+                g[tag].toXML(w, g)
+                w.close()
+                out.write(buf.getvalue().decode("utf-8"))
+            except Exception as e:
+                out.write("ERROR %s: %s\n" % (type(e).__name__, e))
             out.write("\n")
     except Exception as e:
         out = io.StringIO()
@@ -173,6 +207,8 @@ type hbSubsetCase struct {
 	actDump  string
 	badTabs  []string
 	rawBad   []ot.Tag // tables of hbSubsetRawTables that differ
+	cffBad   bool     // CFF dump differs
+	cffBytes bool     // CFF table byte-identical to the expected one
 	shapeErr string
 	planErr  string
 }
@@ -212,6 +248,23 @@ func compareHBSubsetRawTables(out []byte, expected, diffDir, prefix string) ([]o
 		}
 	}
 	return bad, nil
+}
+
+// sameHBSubsetCFFBytes reports whether our subset and the expected font
+// both have a CFF table and the two are byte-identical.
+func sameHBSubsetCFFBytes(out []byte, expected string) bool {
+	expData, err := os.ReadFile(expected)
+	if err != nil {
+		return false
+	}
+	expFont, err1 := ot.ParseFont(expData, 0)
+	actFont, err2 := ot.ParseFont(out, 0)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	e, errE := expFont.TableData(ot.TagCFF)
+	a, errA := actFont.TableData(ot.TagCFF)
+	return errE == nil && errA == nil && bytes.Equal(e, a)
 }
 
 func (c *hbSubsetCase) label() string {
@@ -495,6 +548,7 @@ func runHBSubsetCase(c *hbSubsetCase, dir string, index int) {
 		c.err = "raw tables: " + err.Error()
 		return
 	}
+	c.cffBytes = sameHBSubsetCFFBytes(out, c.expected)
 
 	// The shape check needs text; skip it for "*", "no-unicodes" and
 	// explicit glyph lists.
@@ -638,6 +692,7 @@ func splitHBDump(dump string) map[string]string {
 		for _, t := range hbSubsetLayoutTables {
 			sections[t] = dump
 		}
+		sections["CFF"] = dump
 		return sections
 	}
 	var cur string
@@ -739,12 +794,16 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 			continue
 		}
 		runHBSubsetCase(c, tmp, i)
-		if c.skip != "" || c.outFont == "" || c.noDump {
+		if c.skip != "" || c.outFont == "" {
 			continue
+		}
+		tags := "CFF "
+		if !c.noDump {
+			tags = strings.Join(hbSubsetLayoutTables, ",") + "," + tags
 		}
 		c.expDump = filepath.Join(tmp, fmt.Sprintf("case%04d.expected.txt", i))
 		c.actDump = filepath.Join(tmp, fmt.Sprintf("case%04d.actual.txt", i))
-		fmt.Fprintf(&manifest, "%s\t%s\n%s\t%s\n", c.expected, c.expDump, c.outFont, c.actDump)
+		fmt.Fprintf(&manifest, "%s\t%s\t%s\n%s\t%s\t%s\n", c.expected, c.expDump, tags, c.outFont, c.actDump, tags)
 	}
 
 	// Dump layout tables of all fonts in one python run.
@@ -767,6 +826,7 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 	// Compare.
 	type stats struct {
 		total, passed, failed, skipped, layout, shape, errs, plan int
+		cff, cffBytes                                             int
 		tables                                                    map[string]int
 	}
 	perFile := make(map[string]*stats)
@@ -796,12 +856,22 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 				c.err = "dump missing"
 			} else {
 				es, as := splitHBDump(string(exp)), splitHBDump(string(act))
-				for _, tag := range hbSubsetLayoutTables {
-					if es[tag] != as[tag] {
-						c.badTabs = append(c.badTabs, tag)
+				if !c.noDump {
+					for _, tag := range hbSubsetLayoutTables {
+						if es[tag] != as[tag] {
+							c.badTabs = append(c.badTabs, tag)
+						}
 					}
 				}
-				if len(c.badTabs) > 0 && diffDir != "" {
+				c.cffBad = es["CFF"] != as["CFF"]
+				if c.cffBad {
+					st.cff++
+					t.Logf("CFF %s: dump differs", c.label())
+				}
+				if c.cffBytes {
+					st.cffBytes++
+				}
+				if (len(c.badTabs) > 0 || c.cffBad) && diffDir != "" {
 					prefix := filepath.Join(diffDir, fmt.Sprintf("%s.%04d", c.suite, i))
 					_ = os.WriteFile(prefix+".expected.txt", exp, 0o644)
 					_ = os.WriteFile(prefix+".actual.txt", act, 0o644)
@@ -853,8 +923,8 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 
 	if os.Getenv("HB_TABLE_OUTPUT") == "1" {
 		all := stats{tables: make(map[string]int)}
-		t.Logf("\n| Suite | Cases | Passed | Failed | Layout | GSUB | GPOS | GDEF | name | post | Shape | Error | Skipped | Plan |")
-		t.Logf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+		t.Logf("\n| Suite | Cases | Passed | Failed | Layout | GSUB | GPOS | GDEF | name | post | Shape | Error | Skipped | Plan | CFF | CFF bytes |")
+		t.Logf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 		for _, name := range sorted {
 			st := perFile[name]
 			all.total += st.total
@@ -865,16 +935,18 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 			all.errs += st.errs
 			all.skipped += st.skipped
 			all.plan += st.plan
+			all.cff += st.cff
+			all.cffBytes += st.cffBytes
 			for tag, n := range st.tables {
 				all.tables[tag] += n
 			}
-			t.Logf("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |", name,
+			t.Logf("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |", name,
 				st.total, st.passed, st.failed, st.layout, st.tables["GSUB"], st.tables["GPOS"], st.tables["GDEF"],
-				st.tables["name"], st.tables["post"], st.shape, st.errs, st.skipped, st.plan)
+				st.tables["name"], st.tables["post"], st.shape, st.errs, st.skipped, st.plan, st.cff, st.cffBytes)
 		}
-		t.Logf("| **total** | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |",
+		t.Logf("| **total** | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |",
 			all.total, all.passed, all.failed, all.layout, all.tables["GSUB"], all.tables["GPOS"], all.tables["GDEF"],
-			all.tables["name"], all.tables["post"], all.shape, all.errs, all.skipped, all.plan)
+			all.tables["name"], all.tables["post"], all.shape, all.errs, all.skipped, all.plan, all.cff, all.cffBytes)
 	}
 
 	for _, name := range sorted {
@@ -883,6 +955,12 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 			t.Errorf("REGRESSION in %s: %d failures (known: %d)", name, got, known)
 		} else if got < known {
 			t.Logf("PROGRESS in %s: %d failures (known: %d), update hbSubsetKnownFailures", name, got, known)
+		}
+		got, known = perFile[name].cff, hbSubsetCFFKnownFailures[name]
+		if got > known {
+			t.Errorf("CFF REGRESSION in %s: %d CFF mismatches (known: %d)", name, got, known)
+		} else if got < known {
+			t.Logf("CFF PROGRESS in %s: %d CFF mismatches (known: %d), update hbSubsetCFFKnownFailures", name, got, known)
 		}
 		got, known = perFile[name].plan, hbSubsetPlanKnownFailures[name]
 		if got > known {

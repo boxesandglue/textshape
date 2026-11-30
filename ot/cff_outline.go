@@ -61,12 +61,15 @@ func cffGlyphOutline(cff *CFF, gid GlyphID) (GlyphOutline, bool) {
 		return GlyphOutline{}, false
 	}
 
+	// HarfBuzz equivalent: cff1_cs_interp_env_t (hb-cff1-interp-cs.hh:43),
+	// the local subrs of the glyph's Font DICT
+	localSubrs := cff.LocalSubrsFor(gid)
 	interp := cffDrawInterpreter{
 		stack:       make([]float64, 0, 48),
 		globalSubrs: cff.GlobalSubrs,
-		localSubrs:  cff.LocalSubrs,
+		localSubrs:  localSubrs,
 		globalBias:  calcSubrBias(len(cff.GlobalSubrs)),
-		localBias:   calcSubrBias(len(cff.LocalSubrs)),
+		localBias:   calcSubrBias(len(localSubrs)),
 	}
 
 	interp.execute(cs)

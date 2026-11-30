@@ -3,6 +3,7 @@ package subset
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"sort"
 
 	"github.com/boxesandglue/textshape/ot"
@@ -14,6 +15,7 @@ type sidRemap struct {
 	mapping map[int]int // old custom SID index -> new custom SID index
 	strings []string    // original strings in new order
 	next    int         // next available custom SID index
+	orig    []string    // custom strings of the original font, for addSID
 }
 
 const numStdStrings = 391
@@ -54,6 +56,9 @@ func (r *sidRemap) add(sid int, origStrings []string) int {
 
 	return newIdx + numStdStrings
 }
+
+// addSID is add with the custom strings the map was created with.
+func (r *sidRemap) addSID(sid int) int { return r.add(sid, r.orig) }
 
 // get returns the remapped SID for an original SID.
 func (r *sidRemap) get(sid int) int {
@@ -139,10 +144,29 @@ func collectSubrClosure(charStrings [][]byte, globalSubrs, localSubrs [][]byte) 
 	for _, cs := range charStrings {
 		hintCount := 0
 		stack := make([]int, 0, 48)
-		collectSubrsFromCharString(cs, globalSubrs, localSubrs, globalBias, localBias, globalClosure, localClosure, &hintCount, &stack, 0)
+		collectSubrsFromCharString(cs, globalSubrs, localSubrs, globalBias, localBias, globalClosure, localClosure, &hintCount, &stack, 0, nil, subrRef{})
 	}
 
 	return globalClosure, localClosure
+}
+
+// subrHintCounts records, per subroutine, the hint count of the calling
+// charstring at the first hintmask or cntrmask inside the subroutine.
+// The mask length depends on the stems the caller declared, so a
+// subroutine cannot be re-encoded on its own. Like HarfBuzz, which
+// parses a subroutine once in the context of its first caller, the
+// first count wins.
+// HarfBuzz equivalent: subr_subset_param_t and parsed_cs_str_t in
+// hb-subset-cff-common.hh (hintmask_size of the calling env)
+type subrHintCounts struct {
+	global map[int]int
+	local  map[int]int
+}
+
+// subrRef names the subroutine the closure walker is in.
+type subrRef struct {
+	local, global bool
+	num           int
 }
 
 // maxSubrCallDepth bounds the closure walker against malformed fonts with
@@ -166,7 +190,7 @@ const maxSubrCallDepth = 64
 // Use the depth parameter to bound against malformed circular subroutines.
 func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 	globalBias, localBias int, globalClosure, localClosure map[int]bool,
-	hintCount *int, stack *[]int, depth int) {
+	hintCount *int, stack *[]int, depth int, hints *subrHintCounts, cur subrRef) {
 
 	if depth > maxSubrCallDepth {
 		return
@@ -227,6 +251,15 @@ func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 				// Any remaining pairs on the stack are implicit vstem hints
 				*hintCount += len(*stack) / 2
 				*stack = (*stack)[:0]
+				if hints != nil && (cur.local || cur.global) {
+					m := hints.global
+					if cur.local {
+						m = hints.local
+					}
+					if _, ok := m[cur.num]; !ok {
+						m[cur.num] = *hintCount
+					}
+				}
 				// Skip mask bytes (ceil(hintCount / 8))
 				maskBytes := (*hintCount + 7) / 8
 				pos += maskBytes
@@ -239,7 +272,8 @@ func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 					if subrNum >= 0 && subrNum < len(localSubrs) {
 						localClosure[subrNum] = true
 						collectSubrsFromCharString(localSubrs[subrNum], globalSubrs, localSubrs,
-							globalBias, localBias, globalClosure, localClosure, hintCount, stack, depth+1)
+							globalBias, localBias, globalClosure, localClosure, hintCount, stack, depth+1,
+							hints, subrRef{local: true, num: subrNum})
 					}
 				}
 			case 29: // callgsubr (global)
@@ -251,7 +285,8 @@ func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 					if subrNum >= 0 && subrNum < len(globalSubrs) {
 						globalClosure[subrNum] = true
 						collectSubrsFromCharString(globalSubrs[subrNum], globalSubrs, localSubrs,
-							globalBias, localBias, globalClosure, localClosure, hintCount, stack, depth+1)
+							globalBias, localBias, globalClosure, localClosure, hintCount, stack, depth+1,
+							hints, subrRef{global: true, num: subrNum})
 					}
 				}
 			case 11: // return
@@ -508,74 +543,157 @@ func (p *Plan) subsetCFF() ([]byte, error) {
 		return nil, nil
 	}
 
-	// 1. Create SID remapping (like HarfBuzz's remap_sid_t)
-	sidmap := newSIDRemap()
+	// HarfBuzz equivalent: cff1_subset_plan::create in hb-subset-cff1.cc
+	pl := &cff1Plan{sidmap: newSIDRemap()}
+	pl.sidmap.orig = cff.Strings
 
-	// 2. Collect SIDs from TopDict first (like HarfBuzz: collect_sids_in_dicts)
-	newTopDictSIDs := topDictSIDs{
-		Version:    sidmap.add(cff.TopDict.Version, cff.Strings),
-		Notice:     sidmap.add(cff.TopDict.Notice, cff.Strings),
-		FullName:   sidmap.add(cff.TopDict.FullName, cff.Strings),
-		FamilyName: sidmap.add(cff.TopDict.FamilyName, cff.Strings),
-		Weight:     sidmap.add(cff.TopDict.Weight, cff.Strings),
+	// oldGID returns the source glyph of new glyph gid. A padding slot of
+	// FlagRetainGIDs stands for the old glyph with its number.
+	oldGID := func(gid int) ot.GlyphID {
+		if old, ok := p.reverseMap[ot.GlyphID(gid)]; ok {
+			return old
+		}
+		return ot.GlyphID(gid)
 	}
 
-	// 3. Collect CharStrings for kept glyphs
-	// Like HarfBuzz: only glyphs in glyphSet get their original CharString,
-	// all other slots (padding for FlagRetainGIDs) get just endchar
+	// 1. Font DICTs: a CID-keyed font keeps the ones its glyphs use
+	// (HarfBuzz: hb_plan_subset_cff_fdselect), a name-keyed font has one
+	// made from its top-level Private DICT.
+	var fdmap []int // new FD index -> old FD index
+	if cff.IsCID {
+		var err error
+		if pl.fdSelect, fdmap, err = planCFF1FDSelect(cff, p.numOutputGlyphs, oldGID); err != nil {
+			return nil, err
+		}
+		for _, old := range fdmap {
+			fd := &cff.FDArray[old]
+			pl.fds = append(pl.fds, cff1FD{fontDict: fd, private: fd.PrivateDict.Ops})
+		}
+	} else {
+		fdmap = []int{0}
+		pl.fds = []cff1FD{{private: cff.PrivateDict.Ops}}
+	}
+
+	// 2. SIDs of the name strings in the DICTs come before the glyph
+	// names (HarfBuzz: collect_sids_in_dicts)
+	pl.collectSIDs(&cff.TopDict)
+
+	// 3. The charset is subset unless the font uses a predefined one and
+	// no glyph is renumbered (HarfBuzz: subset_charset). A CID-keyed font
+	// keeps the CIDs, or gets CID = new GID with FlagCFFIdentityCharset;
+	// a name-keyed one gets remapped SIDs.
+	identityCharset := cff.IsCID && p.input.Flags&FlagCFFIdentityCharset != 0
+	subsetCharset := cff.TopDict.Charset > 2 || identityCharset
+	for newGID, old := range p.reverseMap {
+		if newGID != old {
+			subsetCharset = true
+			break
+		}
+	}
+	if subsetCharset {
+		// HarfBuzz: plan_subset_charset
+		sids := make([]int, 0, p.numOutputGlyphs)
+		for newGID := 1; newGID < p.numOutputGlyphs; newGID++ {
+			var sid int
+			switch {
+			case identityCharset:
+				sid = newGID
+			case cff.IsCID:
+				sid = cffGlyphSID(cff, oldGID(newGID))
+			default:
+				sid = pl.sidmap.addSID(cffGlyphSID(cff, oldGID(newGID)))
+			}
+			sids = append(sids, sid)
+		}
+		pl.charset = buildCFF1Charset(sids)
+	}
+
+	// The local subrs of a Font DICT and their bias.
+	localSubrs := func(fd int) [][]byte {
+		if cff.IsCID {
+			return cff.FDArray[fd].LocalSubrs
+		}
+		return cff.LocalSubrs
+	}
+	globalBias := calcSubrBias(len(cff.GlobalSubrs))
+
+	// 4. Collect CharStrings for kept glyphs and the subroutine closures,
+	// the local ones per Font DICT. Like HarfBuzz, only glyphs in
+	// glyphSet get their original CharString, all other slots (padding
+	// for FlagRetainGIDs) get just endchar.
+	// HarfBuzz equivalent: subr_subsetter_t::subset in hb-subset-cff-common.hh
 	usedCharStrings := make([][]byte, p.numOutputGlyphs)
-	subsetCharStrings := make([][]byte, 0, len(p.glyphSet))
-
+	glyphFD := make([]int, p.numOutputGlyphs) // old FD of each kept glyph
+	globalClosure := make(map[int]bool)
+	localClosures := make([]map[int]bool, max(len(cff.FDArray), 1))
+	globalHints := make(map[int]int)
+	localHints := make([]map[int]int, len(localClosures))
+	for i := range localClosures {
+		localClosures[i] = make(map[int]bool)
+		localHints[i] = make(map[int]int)
+	}
 	for newGID := 0; newGID < p.numOutputGlyphs; newGID++ {
-		oldGID, exists := p.reverseMap[ot.GlyphID(newGID)]
-		if !exists {
-			oldGID = ot.GlyphID(newGID) // FlagRetainGIDs: oldGID == newGID
-		}
-
-		// Only include actual CharString if glyph is in the subset
-		if p.glyphSet[oldGID] && int(oldGID) < len(cff.CharStrings) {
-			usedCharStrings[newGID] = cff.CharStrings[oldGID]
-			subsetCharStrings = append(subsetCharStrings, cff.CharStrings[oldGID])
-		} else {
-			// Padding slot or out-of-range: just endchar (like HarfBuzz)
+		old := oldGID(newGID)
+		if !p.glyphSet[old] || int(old) >= len(cff.CharStrings) {
 			usedCharStrings[newGID] = []byte{14} // endchar
+			glyphFD[newGID] = -1
+			continue
 		}
+		fd := cff.FDIndex(old)
+		if cff.IsCID && fd >= len(cff.FDArray) {
+			return nil, fmt.Errorf("CFF: glyph %d has Font DICT %d of %d", old, fd, len(cff.FDArray))
+		}
+		cs := cff.CharStrings[old]
+		usedCharStrings[newGID] = cs
+		glyphFD[newGID] = fd
+		subrs := localSubrs(fd)
+		hintCount := 0
+		stack := make([]int, 0, 48)
+		collectSubrsFromCharString(cs, cff.GlobalSubrs, subrs, globalBias, calcSubrBias(len(subrs)),
+			globalClosure, localClosures[fd], &hintCount, &stack, 0,
+			&subrHintCounts{global: globalHints, local: localHints[fd]}, subrRef{})
 	}
 
-	// 4. Collect subroutine closure ONLY from glyphs actually in the subset
-	// (like HarfBuzz's subr_subsetter_t::collect_subrs)
-	globalClosure, localClosure := collectSubrClosure(subsetCharStrings, cff.GlobalSubrs, cff.LocalSubrs)
-
-	// 5. Create subroutine remaps (like HarfBuzz's subr_remap_t)
+	// 5. Create subroutine remaps (like HarfBuzz's subr_remaps_t)
 	globalRemap := newSubrRemap()
 	globalRemap.create(globalClosure)
-	localRemap := newSubrRemap()
-	localRemap.create(localClosure)
-
-	// Calculate old biases
-	oldGlobalBias := calcSubrBias(len(cff.GlobalSubrs))
-	oldLocalBias := calcSubrBias(len(cff.LocalSubrs))
-
-	// 6. Remap CharStrings with new subroutine numbers
-	// Pre-compute total hint count per charstring (including subroutines) for correct hintmask byte skipping
-	for i := range usedCharStrings {
-		hc := computeTotalHintCount(usedCharStrings[i], cff.GlobalSubrs, cff.LocalSubrs, oldGlobalBias, oldLocalBias)
-		usedCharStrings[i] = remapCharStringSubrs(usedCharStrings[i], globalRemap, localRemap, oldGlobalBias, oldLocalBias, hc)
+	localRemaps := make([]*subrRemap, len(localClosures))
+	for fd := range localClosures {
+		localRemaps[fd] = newSubrRemap()
+		localRemaps[fd].create(localClosures[fd])
 	}
 
-	// 7. Build new subroutine arrays (only used ones, in order)
-	newGlobalSubrs := extractUsedSubrs(cff.GlobalSubrs, globalClosure, globalRemap, localRemap, cff.GlobalSubrs, cff.LocalSubrs, oldGlobalBias, oldLocalBias)
-	newLocalSubrs := extractUsedSubrs(cff.LocalSubrs, localClosure, globalRemap, localRemap, cff.GlobalSubrs, cff.LocalSubrs, oldGlobalBias, oldLocalBias)
+	// 6. Remap CharStrings with new subroutine numbers. The total hint
+	// count (including subroutines) is needed to skip hintmask bytes.
+	// HarfBuzz equivalent: subr_subsetter_t::encode_charstrings
+	for i, fd := range glyphFD {
+		if fd < 0 {
+			continue
+		}
+		subrs := localSubrs(fd)
+		localBias := calcSubrBias(len(subrs))
+		hc := computeTotalHintCount(usedCharStrings[i], cff.GlobalSubrs, subrs, globalBias, localBias)
+		usedCharStrings[i] = remapCharStringSubrs(usedCharStrings[i], globalRemap, localRemaps[fd], globalBias, localBias, hc)
+	}
+	pl.charStrings = usedCharStrings
 
-	// 8. Build new Charset with remapped SIDs
-	newCharset := buildCFFCharsetWithRemap(cff.Charset, p.reverseMap, p.numOutputGlyphs, sidmap, cff.Strings)
+	// 7. Build new subroutine arrays (only used ones, in order). Like
+	// HarfBuzz' encode_globalsubrs, a local call inside a global subr is
+	// remapped with the local subrs of Font DICT 0.
+	pl.globalSubrs = extractUsedSubrs(cff.GlobalSubrs, globalClosure, globalHints, globalRemap, localRemaps[0],
+		cff.GlobalSubrs, localSubrs(0), globalBias, calcSubrBias(len(localSubrs(0))))
+	for i, old := range fdmap {
+		subrs := localSubrs(old)
+		pl.fds[i].localSubrs = extractUsedSubrs(subrs, localClosures[old], localHints[old], globalRemap, localRemaps[old],
+			cff.GlobalSubrs, subrs, globalBias, calcSubrBias(len(subrs)))
+	}
 
-	// 9. Serialize with remapped SIDs
-	return serializeCFFWithSIDMap(cff, usedCharStrings, newGlobalSubrs, newLocalSubrs, newCharset, sidmap, newTopDictSIDs)
+	// 8. Serialize
+	return serializeCFF1(cff, pl), nil
 }
 
 // extractUsedSubrs extracts and remaps subroutines that are in the closure.
-func extractUsedSubrs(subrs [][]byte, closure map[int]bool, globalRemap, localRemap *subrRemap,
+func extractUsedSubrs(subrs [][]byte, closure map[int]bool, hints map[int]int, globalRemap, localRemap *subrRemap,
 	globalSubrs, localSubrs [][]byte, oldGlobalBias, oldLocalBias int) [][]byte {
 	if len(closure) == 0 {
 		return nil
@@ -592,8 +710,12 @@ func extractUsedSubrs(subrs [][]byte, closure map[int]bool, globalRemap, localRe
 	result := make([][]byte, len(nums))
 	for newNum, oldNum := range nums {
 		if oldNum >= 0 && oldNum < len(subrs) {
-			// Pre-compute hint count for this subroutine (including its callees)
-			hc := computeTotalHintCount(subrs[oldNum], globalSubrs, localSubrs, oldGlobalBias, oldLocalBias)
+			// The hint count of the first caller at the subroutine's
+			// hintmask; a subroutine without one does not need it.
+			hc, ok := hints[oldNum]
+			if !ok {
+				hc = computeTotalHintCount(subrs[oldNum], globalSubrs, localSubrs, oldGlobalBias, oldLocalBias)
+			}
 			result[newNum] = remapCharStringSubrs(subrs[oldNum], globalRemap, localRemap, oldGlobalBias, oldLocalBias, hc)
 		} else {
 			result[newNum] = []byte{11} // return
@@ -667,67 +789,6 @@ type charsetRange struct {
 	nLeft int // number of remaining SIDs (count - 1)
 }
 
-// buildCFFCharsetWithRemap builds an optimized charset with SID remapping (like HarfBuzz).
-// Automatically chooses Format 0, 1, or 2 based on which is smallest.
-func buildCFFCharsetWithRemap(origCharset []ot.GlyphID, reverseMap map[ot.GlyphID]ot.GlyphID, numGlyphs int, sidmap *sidRemap, origStrings []string) []byte {
-	if numGlyphs <= 1 {
-		return []byte{0} // Format 0, only .notdef
-	}
-
-	// 1. Collect all SIDs (remapped)
-	sids := make([]int, numGlyphs-1)
-	for newGID := 1; newGID < numGlyphs; newGID++ {
-		oldGID, exists := reverseMap[ot.GlyphID(newGID)]
-		if !exists {
-			oldGID = ot.GlyphID(newGID) // FlagRetainGIDs
-		}
-
-		var sid int
-		if int(oldGID) < len(origCharset) {
-			origSID := int(origCharset[oldGID])
-			sid = sidmap.add(origSID, origStrings)
-		} else {
-			sid = newGID
-		}
-		sids[newGID-1] = sid
-	}
-
-	// 2. Build ranges (for Format 1/2)
-	var ranges []charsetRange
-	needsTwoBytes := false
-	i := 0
-	for i < len(sids) {
-		first := sids[i]
-		count := 1
-		for i+count < len(sids) && sids[i+count] == first+count {
-			count++
-		}
-		nLeft := count - 1
-		if nLeft > 255 {
-			needsTwoBytes = true
-		}
-		ranges = append(ranges, charsetRange{first: first, nLeft: nLeft})
-		i += count
-	}
-
-	// 3. Calculate sizes for each format
-	format0Size := 1 + (numGlyphs-1)*2
-	format1Size := 1 + len(ranges)*3 // first(2) + nLeft(1)
-	format2Size := 1 + len(ranges)*4 // first(2) + nLeft(2)
-
-	// 4. Choose smallest format (like HarfBuzz)
-	// Format 1 can only be used if all nLeft values fit in 1 byte
-	if !needsTwoBytes && format1Size < format0Size {
-		// Use Format 1
-		return buildCharsetFormat1(ranges)
-	} else if format2Size < format0Size {
-		// Use Format 2
-		return buildCharsetFormat2(ranges)
-	}
-	// Use Format 0
-	return buildCharsetFormat0(sids)
-}
-
 // buildCharsetFormat0 builds a Format 0 charset (array of SIDs).
 func buildCharsetFormat0(sids []int) []byte {
 	buf := make([]byte, 1+len(sids)*2)
@@ -758,184 +819,6 @@ func buildCharsetFormat2(ranges []charsetRange) []byte {
 		binary.BigEndian.PutUint16(buf[1+i*4+2:], uint16(r.nLeft))
 	}
 	return buf
-}
-
-// topDictSIDs holds the remapped SIDs for TopDict fields.
-type topDictSIDs struct {
-	Version    int
-	Notice     int
-	FullName   int
-	FamilyName int
-	Weight     int
-}
-
-// serializeCFFWithSIDMap writes the complete CFF table with SID remapping (like HarfBuzz).
-func serializeCFFWithSIDMap(original *ot.CFF, charStrings [][]byte,
-	globalSubrs, localSubrs [][]byte, charset []byte,
-	sidmap *sidRemap, topSIDs topDictSIDs) ([]byte, error) {
-
-	var buf bytes.Buffer
-
-	// Phase 1: Calculate sizes and offsets
-	headerSize := 4
-
-	// Name INDEX
-	nameData := [][]byte{[]byte(original.Name)}
-	nameINDEX := buildINDEX(nameData)
-
-	// String INDEX - now contains the remapped custom strings
-	stringData := make([][]byte, len(sidmap.strings))
-	for i, s := range sidmap.strings {
-		stringData[i] = []byte(s)
-	}
-	stringINDEX := buildINDEX(stringData)
-
-	// Global Subrs INDEX
-	globalSubrsINDEX := buildINDEX(globalSubrs)
-
-	// CharStrings INDEX
-	charStringsINDEX := buildINDEX(charStrings)
-
-	// Private DICT
-	var privateDict bytes.Buffer
-	writePrivateDict(&privateDict, &original.PrivateDict, false, 0)
-
-	// Local Subrs offset calculation
-	localSubrsINDEX := buildINDEX(localSubrs)
-	subrsOperatorSize := 0
-	if len(localSubrs) > 0 {
-		currentLen := privateDict.Len()
-		estimatedOffset := currentLen + 3
-		encodedSize := len(encodeCFFInt(estimatedOffset)) + 1
-		actualOffset := currentLen + encodedSize
-		if actualOffset != estimatedOffset {
-			encodedSize = len(encodeCFFInt(actualOffset)) + 1
-		}
-		subrsOperatorSize = encodedSize
-	}
-
-	privateDictSize := privateDict.Len() + subrsOperatorSize
-
-	// Build Top DICT with remapped SIDs (like HarfBuzz). It holds the
-	// offsets of the data behind it, and its own length depends on how many
-	// bytes those offsets take. Rebuild it until the length stays the same:
-	// moving the offsets by the growth can push one over an encoding
-	// boundary (107/108, 1131/1132, 32767/32768) and grow the DICT again.
-	// Offsets only grow, so the loop ends.
-	topDictINDEX := buildINDEX([][]byte{buildTopDictWithSIDs(original, topSIDs, 0, 0, privateDictSize, 0)})
-	for {
-		charsetOffset := headerSize + len(nameINDEX) + len(topDictINDEX) + len(stringINDEX) + len(globalSubrsINDEX)
-		charStringsOffset := charsetOffset + len(charset)
-		privateDictOffset := charStringsOffset + len(charStringsINDEX)
-		next := buildINDEX([][]byte{buildTopDictWithSIDs(original, topSIDs, charsetOffset, charStringsOffset, privateDictSize, privateDictOffset)})
-		done := len(next) == len(topDictINDEX)
-		topDictINDEX = next
-		if done {
-			break
-		}
-	}
-
-	// Phase 2: Write the CFF data
-
-	// Header (like HarfBuzz: offSize = 4)
-	buf.WriteByte(1) // major
-	buf.WriteByte(0) // minor
-	buf.WriteByte(4) // hdrSize
-	buf.WriteByte(4) // offSize
-
-	// Name INDEX
-	buf.Write(nameINDEX)
-
-	// Top DICT INDEX
-	buf.Write(topDictINDEX)
-
-	// String INDEX
-	buf.Write(stringINDEX)
-
-	// Global Subrs INDEX
-	buf.Write(globalSubrsINDEX)
-
-	// Charset
-	buf.Write(charset)
-
-	// CharStrings INDEX
-	buf.Write(charStringsINDEX)
-
-	// Private DICT - write with correct Subrs offset
-	privateDict.Reset()
-	subrsOffset := 0
-	if len(localSubrs) > 0 {
-		writePrivateDict(&privateDict, &original.PrivateDict, false, 0)
-		baseSize := privateDict.Len()
-
-		estimatedOffset := baseSize + 3
-		encodedSize := len(encodeCFFInt(estimatedOffset)) + 1
-		actualOffset := baseSize + encodedSize
-		if actualOffset != estimatedOffset {
-			encodedSize = len(encodeCFFInt(actualOffset)) + 1
-			actualOffset = baseSize + encodedSize
-		}
-		subrsOffset = actualOffset
-
-		privateDict.Reset()
-		writePrivateDict(&privateDict, &original.PrivateDict, true, subrsOffset)
-	} else {
-		writePrivateDict(&privateDict, &original.PrivateDict, false, 0)
-	}
-	buf.Write(privateDict.Bytes())
-
-	// Local Subrs INDEX
-	if len(localSubrs) > 0 {
-		buf.Write(localSubrsINDEX)
-	}
-
-	return buf.Bytes(), nil
-}
-
-// buildTopDictWithSIDs creates a Top DICT with remapped SIDs (like HarfBuzz).
-func buildTopDictWithSIDs(original *ot.CFF, sids topDictSIDs, charsetOff, charStringsOff, privateSize, privateOff int) []byte {
-	var buf bytes.Buffer
-
-	// Write SID entries (like HarfBuzz's cff1_top_dict_op_serializer_t)
-	if sids.Version != 0 {
-		writeDictInt(&buf, sids.Version, 0) // version
-	}
-	if sids.Notice != 0 {
-		writeDictInt(&buf, sids.Notice, 1) // Notice
-	}
-	if sids.FullName != 0 {
-		writeDictInt(&buf, sids.FullName, 2) // FullName
-	}
-	if sids.FamilyName != 0 {
-		writeDictInt(&buf, sids.FamilyName, 3) // FamilyName
-	}
-	if sids.Weight != 0 {
-		writeDictInt(&buf, sids.Weight, 4) // Weight
-	}
-
-	// FontMatrix (operator 12 7), only when the font does not use the
-	// default. Dropping it scales a font with 4000 units per em by four.
-	if len(original.TopDict.FontMatrix) > 0 {
-		buf.Write(original.TopDict.FontMatrix)
-		buf.WriteByte(12)
-		buf.WriteByte(7)
-	}
-
-	// FontBBox (operator 5) - REQUIRED
-	writeIntArray(&buf, original.TopDict.FontBBox[:], 5)
-
-	// charset (operator 15)
-	writeDictInt(&buf, charsetOff, 15)
-
-	// CharStrings (operator 17)
-	writeDictInt(&buf, charStringsOff, 17)
-
-	// Private (operator 18) - size and offset
-	buf.Write(encodeCFFInt(privateSize))
-	buf.Write(encodeCFFInt(privateOff))
-	buf.WriteByte(18)
-
-	return buf.Bytes()
 }
 
 // buildINDEX creates a CFF INDEX structure.
@@ -1010,77 +893,6 @@ func writeOffset(buf []byte, offset, size int) {
 	}
 }
 
-// buildTopDict creates a Top DICT with the given entries.
-func buildTopDict(entries map[int][]int) []byte {
-	var buf bytes.Buffer
-
-	// Write entries in a consistent order
-	keys := make([]int, 0, len(entries))
-	for k := range entries {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-
-	for _, op := range keys {
-		vals := entries[op]
-		for _, v := range vals {
-			buf.Write(encodeCFFInt(v))
-		}
-		if op >= 256 {
-			buf.WriteByte(12)
-			buf.WriteByte(byte(op & 0xff))
-		} else {
-			buf.WriteByte(byte(op))
-		}
-	}
-
-	return buf.Bytes()
-}
-
-// writeDictInt writes an integer operand followed by an operator.
-func writeDictInt(buf *bytes.Buffer, val int, op int) {
-	buf.Write(encodeCFFInt(val))
-	if op >= 256 {
-		buf.WriteByte(12)
-		buf.WriteByte(byte(op & 0xff))
-	} else {
-		buf.WriteByte(byte(op))
-	}
-}
-
-// writeIntArray writes an array of integers followed by an operator.
-func writeIntArray(buf *bytes.Buffer, vals []int, op int) {
-	for _, v := range vals {
-		buf.Write(encodeCFFInt(v))
-	}
-	if op >= 256 {
-		buf.WriteByte(12)
-		buf.WriteByte(byte(op & 0xff))
-	} else {
-		buf.WriteByte(byte(op))
-	}
-}
-
-// encodeCFFInt encodes an integer in CFF DICT format.
-func encodeCFFInt(v int) []byte {
-	if v >= -107 && v <= 107 {
-		return []byte{byte(v + 139)}
-	}
-	if v >= 108 && v <= 1131 {
-		v -= 108
-		return []byte{byte(v/256 + 247), byte(v % 256)}
-	}
-	if v >= -1131 && v <= -108 {
-		v = -v - 108
-		return []byte{byte(v/256 + 251), byte(v % 256)}
-	}
-	if v >= -32768 && v <= 32767 {
-		return []byte{28, byte(v >> 8), byte(v)}
-	}
-	// 4-byte integer
-	return []byte{29, byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
-}
-
 // calcSubrBias calculates subroutine bias based on count.
 func calcSubrBias(count int) int {
 	if count < 1240 {
@@ -1090,59 +902,4 @@ func calcSubrBias(count int) int {
 		return 1131
 	}
 	return 32768
-}
-
-// writePrivateDict writes all Private DICT fields like HarfBuzz does.
-// This ensures maximum compatibility with PDF renderers.
-func writePrivateDict(buf *bytes.Buffer, pd *ot.PrivateDict, includeSubrs bool, subrsOffset int) {
-	// BlueValues (op 6)
-	if len(pd.BlueValues) > 0 {
-		writeIntArray(buf, pd.BlueValues, 6)
-	}
-	// OtherBlues (op 7)
-	if len(pd.OtherBlues) > 0 {
-		writeIntArray(buf, pd.OtherBlues, 7)
-	}
-	// FamilyBlues (op 8) - HarfBuzz copies this
-	if len(pd.FamilyBlues) > 0 {
-		writeIntArray(buf, pd.FamilyBlues, 8)
-	}
-	// FamilyOtherBlues (op 9) - HarfBuzz copies this
-	if len(pd.FamilyOtherBlues) > 0 {
-		writeIntArray(buf, pd.FamilyOtherBlues, 9)
-	}
-	// BlueScale (op 12 9) - HarfBuzz copies this if non-default
-	// Default is 0.039625, we skip for now since it's a float
-	// BlueFuzz (op 12 11) - HarfBuzz copies this if non-default
-	if pd.BlueFuzz != 1 { // 1 is default
-		writeDictInt(buf, pd.BlueFuzz, 12<<8|11)
-	}
-	// StdHW (op 10)
-	if pd.StdHW != 0 {
-		writeDictInt(buf, pd.StdHW, 10)
-	}
-	// StdVW (op 11)
-	if pd.StdVW != 0 {
-		writeDictInt(buf, pd.StdVW, 11)
-	}
-	// StemSnapH (op 12 12) - HarfBuzz copies this
-	if len(pd.StemSnapH) > 0 {
-		writeIntArray(buf, pd.StemSnapH, 12<<8|12)
-	}
-	// StemSnapV (op 12 13) - HarfBuzz copies this
-	if len(pd.StemSnapV) > 0 {
-		writeIntArray(buf, pd.StemSnapV, 12<<8|13)
-	}
-	// defaultWidthX (op 20) - only if non-zero
-	if pd.DefaultWidthX != 0 {
-		writeDictInt(buf, pd.DefaultWidthX, 20)
-	}
-	// nominalWidthX (op 21)
-	if pd.NominalWidthX != 0 {
-		writeDictInt(buf, pd.NominalWidthX, 21)
-	}
-	// Subrs (op 19) - offset to local subroutines
-	if includeSubrs && subrsOffset > 0 {
-		writeDictInt(buf, subrsOffset, 19)
-	}
 }

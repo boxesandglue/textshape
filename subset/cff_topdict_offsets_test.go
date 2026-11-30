@@ -8,34 +8,41 @@ import (
 )
 
 // TestSerializeCFFTopDictOffsets checks that the offsets in the Top DICT
-// point at the charset and the CharStrings INDEX for every glyph count up
-// to past the encoding boundaries at 1131/1132. The Top DICT holds these
-// offsets and grows when one of them needs a longer encoding, which moves
-// the data behind it again.
+// point at the charset, the CharStrings INDEX and the Private DICT for
+// glyph counts across the 1-, 2- and 3-byte boundaries of a DICT integer.
+// The writer uses fixed-width offsets like HarfBuzz, so the Top DICT
+// length must not depend on them.
 func TestSerializeCFFTopDictOffsets(t *testing.T) {
-	original := &ot.CFF{Name: "Test"}
+	original := &ot.CFF{Name: "Test", TopDict: ot.TopDict{Ops: []ot.DictOp{
+		{Op: cffOpCharStrings, Data: []byte{139, 17}, Args: []int{0}},
+		{Op: cffOpPrivate, Data: []byte{139, 139, 18}, Args: []int{0, 0}},
+	}}}
 	for n := 1; n < 700; n++ {
-		charStrings := make([][]byte, n)
-		charset := []byte{0}
-		for i := range charStrings {
-			charStrings[i] = []byte{14} // endchar
+		pl := &cff1Plan{sidmap: newSIDRemap()}
+		pl.collectSIDs(&original.TopDict)
+		pl.fds = []cff1FD{{private: []ot.DictOp{{Op: 20, Data: []byte{139 + 10, 20}, Args: []int{10}}}}}
+		pl.charStrings = make([][]byte, n)
+		sids := make([]int, 0, n)
+		for i := range pl.charStrings {
+			pl.charStrings[i] = []byte{14} // endchar
 			if i > 0 {
-				charset = append(charset, 0, byte(i))
+				sids = append(sids, 2*i) // no ranges: format 0
 			}
 		}
-		out, err := serializeCFFWithSIDMap(original, charStrings, nil, nil, charset, newSIDRemap(), topDictSIDs{})
-		if err != nil {
-			t.Fatalf("%d glyphs: %v", n, err)
-		}
+		pl.charset = buildCFF1Charset(sids)
+		out := serializeCFF1(original, pl)
 		cff, err := ot.ParseCFF(out)
 		if err != nil {
 			t.Fatalf("%d glyphs: parse: %v", n, err)
 		}
-		if off := cff.TopDict.Charset; !bytes.HasPrefix(out[off:], charset) {
+		if off := cff.TopDict.Charset; !bytes.HasPrefix(out[off:], pl.charset) {
 			t.Fatalf("%d glyphs: charset offset %d does not point at the charset", n, off)
 		}
-		if off := cff.TopDict.CharStrings; !bytes.HasPrefix(out[off:], buildINDEX(charStrings)) {
+		if off := cff.TopDict.CharStrings; !bytes.HasPrefix(out[off:], buildINDEX(pl.charStrings)) {
 			t.Fatalf("%d glyphs: CharStrings offset %d does not point at the CharStrings INDEX", n, off)
+		}
+		if cff.PrivateDict.DefaultWidthX != 10 {
+			t.Fatalf("%d glyphs: defaultWidthX %d, want 10", n, cff.PrivateDict.DefaultWidthX)
 		}
 	}
 }

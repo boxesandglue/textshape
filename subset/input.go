@@ -70,6 +70,14 @@ const (
 	// FlagNameLegacy keeps name records in non-Unicode encodings (for
 	// example Macintosh Roman), like hb-subset --name-legacy.
 	FlagNameLegacy
+
+	// FlagCFFIdentityCharset writes the charset of a CID-keyed CFF subset
+	// with CID = new glyph ID instead of the original CIDs, like
+	// HarfBuzz' HB_SUBSET_FLAGS_CFF_IDENTITY_CHARSET. A PDF needs it when
+	// it embeds the subset as CIDFontType0C and writes glyph IDs as CIDs
+	// into the content stream: the viewer looks the CIDs up in the
+	// charset. It has no effect on a name-keyed font.
+	FlagCFFIdentityCharset
 )
 
 // NewInput creates a new subset input configuration.

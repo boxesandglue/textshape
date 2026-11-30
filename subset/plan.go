@@ -54,13 +54,14 @@ type Plan struct {
 	hasGDEFVarStore            bool
 
 	// Parsed tables (cached for subsetting)
-	cmap *ot.Cmap
-	gdef *ot.GDEF
-	gsub *ot.GSUB
-	gpos *ot.GPOS
-	hmtx *ot.Hmtx
-	glyf *ot.Glyf
-	cff  *ot.CFF
+	cmap   *ot.Cmap
+	gdef   *ot.GDEF
+	gsub   *ot.GSUB
+	gpos   *ot.GPOS
+	hmtx   *ot.Hmtx
+	glyf   *ot.Glyf
+	cff    *ot.CFF
+	cffErr error // why the source CFF table could not be parsed
 
 	// Variation tables (for instancing)
 	fvar *ot.Fvar
@@ -193,7 +194,7 @@ func (p *Plan) parseTables() error {
 	// Parse CFF (optional, for OpenType/CFF fonts)
 	if p.source.HasTable(ot.TagCFF) {
 		data, _ := p.source.TableData(ot.TagCFF)
-		p.cff, _ = ot.ParseCFF(data)
+		p.cff, p.cffErr = ot.ParseCFF(data)
 	}
 
 	// Parse variation tables (for instancing)
