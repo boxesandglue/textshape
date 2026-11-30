@@ -107,8 +107,9 @@ type Plan struct {
 	// fontCoords are the normalized coordinates of a font set to the
 	// instance (hb_font_set_variations), F2DOT14.
 	fontCoords []int
-	// instMetrics are the metrics of the instanced glyphs, nil when they
-	// were not computed (no instancing, or glyf, which is not ported).
+	// instMetrics are the metrics of the instanced glyphs (glyf or CFF2),
+	// nil when they were not computed (no instancing, no outlines to
+	// instance).
 	instMetrics *instanceMetrics
 
 	// numOutputGlyphs is the number of glyphs in the output font.

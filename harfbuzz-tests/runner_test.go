@@ -26,32 +26,38 @@ type TestCase struct {
 	SourceFile   string
 	SourceLine   int
 	OriginalLine string
+	// OwnBufferFlags: the produce flags come from the test options alone,
+	// not from the extra options of run-tests.py (suite flags-default/,
+	// which checks the glyph flags a caller without them gets).
+	OwnBufferFlags bool
 }
 
 // TestOptions holds parsed test options
 type TestOptions struct {
-	Shaper             string // "ot", "fallback", etc.
-	ClusterLevel       int    // 0, 1, 2, 3
-	FaceIndex          int    // For TTC/DFONT collections
-	NoPositions        bool
-	NoClusters         bool
-	Variations         []ot.Variation
-	Features           []ot.Feature
-	Direction          ot.Direction
-	Script             ot.Tag   // Script tag (e.g., "Deva", "Latn")
-	Language           ot.Tag   // Language tag (OpenType, e.g., "ZHS ", "ZHT ")
-	LanguageCandidates []ot.Tag // Multiple language tag candidates in priority order
-	NoGlyphNames       bool     // Use GID numbers instead of glyph names
-	BOT                bool     // Beginning of text flag
-	EOT                bool     // End of text flag
-	UnicodesBefore     []rune   // Pre-context codepoints (--unicodes-before)
-	UnicodesAfter      []rune   // Post-context codepoints (--unicodes-after)
-	NotFoundVSGlyph    int      // --not-found-variation-selector-glyph=N (-1 = not set)
-	FontSize           int      // --font-size=N (0 = use upem, i.e. 1:1 scaling)
-	NED                bool     // --ned: No Extra Data (no clusters, no advances; positions are cumulative)
-	FontBold           float64  // --font-bold=V: synthetic bold (embolden_in_place=false)
-	FontSlant          float64  // --font-slant=V: synthetic slant (no effect on positions)
-	ShowFlags          bool     // --show-flags: expected output carries the glyph flags
+	Shaper              string // "ot", "fallback", etc.
+	ClusterLevel        int    // 0, 1, 2, 3
+	FaceIndex           int    // For TTC/DFONT collections
+	NoPositions         bool
+	NoClusters          bool
+	Variations          []ot.Variation
+	Features            []ot.Feature
+	Direction           ot.Direction
+	Script              ot.Tag   // Script tag (e.g., "Deva", "Latn")
+	Language            ot.Tag   // Language tag (OpenType, e.g., "ZHS ", "ZHT ")
+	LanguageCandidates  []ot.Tag // Multiple language tag candidates in priority order
+	NoGlyphNames        bool     // Use GID numbers instead of glyph names
+	BOT                 bool     // Beginning of text flag
+	EOT                 bool     // End of text flag
+	UnicodesBefore      []rune   // Pre-context codepoints (--unicodes-before)
+	UnicodesAfter       []rune   // Post-context codepoints (--unicodes-after)
+	NotFoundVSGlyph     int      // --not-found-variation-selector-glyph=N (-1 = not set)
+	FontSize            int      // --font-size=N (0 = use upem, i.e. 1:1 scaling)
+	NED                 bool     // --ned: No Extra Data (no clusters, no advances; positions are cumulative)
+	FontBold            float64  // --font-bold=V: synthetic bold (embolden_in_place=false)
+	FontSlant           float64  // --font-slant=V: synthetic slant (no effect on positions)
+	ShowFlags           bool     // --show-flags: expected output carries the glyph flags
+	UnsafeToConcat      bool     // --unsafe-to-concat (BufferFlagProduceUnsafeToConcat)
+	SafeToInsertTatweel bool     // --safe-to-insert-tatweel (BufferFlagProduceSafeToInsertTatweel)
 }
 
 // ExpectedGlyph represents expected output for one glyph
@@ -442,6 +448,10 @@ func parseOptions(s string) (TestOptions, error) {
 			i = next - 1
 		} else if p == "--show-flags" {
 			opts.ShowFlags = true
+		} else if p == "--unsafe-to-concat" {
+			opts.UnsafeToConcat = true
+		} else if p == "--safe-to-insert-tatweel" {
+			opts.SafeToInsertTatweel = true
 		} else if p == "--ned" || p == "-v" {
 			opts.NED = true
 			opts.NoClusters = true
@@ -604,6 +614,7 @@ func loadTestFile(path string) ([]*TestCase, error) {
 
 			tc.SourceFile = filepath.Base(path)
 			tc.SourceLine = lineNum
+			tc.OwnBufferFlags = filepath.Base(fileDir) == "flags-default"
 			tests = append(tests, tc)
 		}
 	}
@@ -689,8 +700,14 @@ func runTest(tc *TestCase, t *testing.T) (passed bool, skipReason string, err er
 		// run-tests.py:283-286 runs every test with --verify --unsafe-to-concat
 		// --safe-to-insert-tatweel. The verification runs separately below, so
 		// that a verify failure (which replaces the result by the
-		// reconstruction) does not hide the glyph comparison.
-		buf.Flags |= ot.BufferFlagProduceUnsafeToConcat | ot.BufferFlagProduceSafeToInsertTatweel
+		// reconstruction) does not hide the glyph comparison. The suite
+		// flags-default/ leaves out the two produce flags.
+		if tc.Options.UnsafeToConcat || !tc.OwnBufferFlags {
+			buf.Flags |= ot.BufferFlagProduceUnsafeToConcat
+		}
+		if tc.Options.SafeToInsertTatweel || !tc.OwnBufferFlags {
+			buf.Flags |= ot.BufferFlagProduceSafeToInsertTatweel
+		}
 		buf.GuessSegmentProperties()
 		return buf
 	}
@@ -961,6 +978,18 @@ var flagSuiteKnownFlagFailures = map[string]int{
 func TestHarfBuzzFlagTests(t *testing.T) {
 	runShapeSuite(t, "flags", flagSuiteKnownFailures, flagSuiteKnownFlagFailures)
 }
+
+// TestHarfBuzzFlagDefaultTests runs the glyph flag tests of flags-default/:
+// the cases of flags/, shaped by hb-shape without --unsafe-to-concat and
+// --safe-to-insert-tatweel (cmd/gen-flag-tests -default-buffer-flags), the
+// flags a caller gets who does not set the two produce flags.
+func TestHarfBuzzFlagDefaultTests(t *testing.T) {
+	runShapeSuite(t, "flags-default", flagSuiteKnownFailures, flagDefaultSuiteKnownFlagFailures)
+}
+
+// flagDefaultSuiteKnownFlagFailures: none, the flag failures of macos.tests
+// in flags/ are UNSAFE_TO_CONCAT alone.
+var flagDefaultSuiteKnownFlagFailures = map[string]int{}
 
 func runShapeSuite(t *testing.T, testsDir string, knownFailures, knownFlagFailures map[string]int) {
 

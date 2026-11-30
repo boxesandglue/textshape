@@ -20,6 +20,15 @@
 //	    harfbuzz-tests/tests/*.tests harfbuzz-tests/flags/*.in
 //
 // Output goes to harfbuzz-tests/flags/<name>.tests.
+//
+// With -default-buffer-flags the command leaves out --unsafe-to-concat and
+// --safe-to-insert-tatweel (unless the test line has them itself) and
+// writes to harfbuzz-tests/flags-default: the glyph flags a caller gets
+// who does not ask for the two (no UNSAFE_TO_CONCAT without UNSAFE_TO_BREAK,
+// no SAFE_TO_INSERT_TATWEEL, Arabic tatweel places unsafe to break):
+//
+//	go run ./cmd/gen-flag-tests -hb-shape /path/to/hb-shape -default-buffer-flags \
+//	    harfbuzz-tests/tests/*.tests harfbuzz-tests/flags/*.in
 package main
 
 import (
@@ -38,10 +47,21 @@ import (
 
 var reFlags = regexp.MustCompile(`#[0-9A-F]+$`)
 
+// defaultBufferFlags: run hb-shape without the produce flags of
+// run-tests.py.
+var defaultBufferFlags bool
+
 func main() {
 	hbShape := flag.String("hb-shape", "hb-shape", "hb-shape binary")
-	outDir := flag.String("out", "harfbuzz-tests/flags", "output directory")
+	outDir := flag.String("out", "", "output directory (default harfbuzz-tests/flags or, with -default-buffer-flags, harfbuzz-tests/flags-default)")
+	flag.BoolVar(&defaultBufferFlags, "default-buffer-flags", false, "leave out --unsafe-to-concat and --safe-to-insert-tatweel")
 	flag.Parse()
+	if *outDir == "" {
+		*outDir = "harfbuzz-tests/flags"
+		if defaultBufferFlags {
+			*outDir = "harfbuzz-tests/flags-default"
+		}
+	}
 	if flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: gen-flag-tests -hb-shape BIN FILE.tests|FILE.in ...")
 		os.Exit(1)
@@ -159,7 +179,8 @@ func otOnly(fields []string) bool {
 }
 
 // runHBShape runs hb-shape like run-tests.py: font, --unicodes, the
-// test's options, then the extra options. The font path is relative to
+// test's options, then the extra options (without the produce flags for
+// -default-buffer-flags). The font path is relative to
 // the directory of the test file, a @sha1 suffix is dropped.
 func runHBShape(hbShape, dir, fontFile, unicodes string, fields []string) (string, string, error) {
 	fontFile = strings.ReplaceAll(fontFile, "\\ ", " ")
@@ -171,7 +192,11 @@ func runHBShape(hbShape, dir, fontFile, unicodes string, fields []string) (strin
 	}
 	args := []string{fontFile, "--unicodes", unicodes}
 	args = append(args, fields...)
-	args = append(args, "--font-funcs=ot", "--unsafe-to-concat", "--safe-to-insert-tatweel", "--verify")
+	args = append(args, "--font-funcs=ot")
+	if !defaultBufferFlags {
+		args = append(args, "--unsafe-to-concat", "--safe-to-insert-tatweel")
+	}
+	args = append(args, "--verify")
 	cmd := exec.Command(hbShape, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -34,9 +34,17 @@ stay out as a comment. Both suites also run every case a second time with
 are counted apart from glyph failures (`knownFlagFailures`,
 `flagSuiteKnownFlagFailures`).
 
+`flags-default/` holds the same cases shaped without `--unsafe-to-concat
+--safe-to-insert-tatweel` (`gen-flag-tests -default-buffer-flags`), run by
+`TestHarfBuzzFlagDefaultTests` without the two produce flags unless a test
+line sets them: the flags a caller gets with the default buffer flags
+(UNSAFE_TO_CONCAT masked off, tatweel places unsafe to break).
+
 ```bash
-go test -run TestHarfBuzzFlagTests -v ./harfbuzz-tests/
+go test -run 'TestHarfBuzzFlag(Default)?Tests' -v ./harfbuzz-tests/
 go run ./cmd/gen-flag-tests -hb-shape /path/to/main/hb-shape \
+    harfbuzz-tests/tests/*.tests harfbuzz-tests/flags/*.in
+go run ./cmd/gen-flag-tests -hb-shape /path/to/main/hb-shape -default-buffer-flags \
     harfbuzz-tests/tests/*.tests harfbuzz-tests/flags/*.in
 ```
 

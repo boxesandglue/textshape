@@ -263,8 +263,7 @@ func mapWdthToWidthClass(width float32) float32 {
 // retained codepoints, and the ulUnicodeRange bits are cleared for blocks
 // without a retained codepoint unless FlagNoPruneUnicodeRanges is set.
 // An instance gets the MVAR deltas of the metrics fields and, when the
-// instanced metrics are known (not for glyf yet, textshape#8), the
-// average advance as xAvgCharWidth.
+// instanced metrics are known, the average advance as xAvgCharWidth.
 // HarfBuzz equivalent: hb-ot-os2-table.hh:229-305 (OS2::subset)
 func (p *Plan) subsetOS2(builder *FontBuilder) {
 	if p.input.ShouldDropTable(ot.TagOS2) || !p.source.HasTable(ot.TagOS2) {

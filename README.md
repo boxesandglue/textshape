@@ -10,11 +10,12 @@ textshape is used in [boxes and glue](https://github.com/boxesandglue/boxesandgl
 
 - **OpenType shaping**: Full GSUB and GPOS support (all lookup types)
 - **Complex scripts**: Arabic, Indic (Devanagari, Bengali, Gujarati, ...), Khmer, Myanmar, Hebrew, Thai, Hangul, USE
-- **Variable fonts**: fvar, gvar, HVAR, avar
+- **Variable fonts**: fvar, avar (also version 2), gvar, HVAR, VVAR, MVAR, FeatureVariations, CFF2 blends
+- **Glyph flags**: unsafe-to-break, unsafe-to-concat and safe-to-insert-tatweel as in HarfBuzz, for line breaking without reshaping
 - **Vertical text**: vmtx, VORG, vertical origins
 - **Synthetic bold/slant**: HarfBuzz-compatible API
-- **Font subsetting**: Reduce fonts to needed glyphs, with variable font instancing
-- **CFF support**: CFF and CFF2 outlines, CFF subsetting (name-keyed and CID-keyed) with subroutine optimization
+- **Font subsetting**: Reduce fonts to needed glyphs like hb-subset; variable fonts stay variable, are pinned to a full instance or limited to axis ranges (partial instancing)
+- **CFF support**: CFF and CFF2 outlines, CFF and CFF2 subsetting (name-keyed and CID-keyed) with subroutine optimization, CFF2 instances optionally downgraded to CFF
 - **Kern fallback**: Legacy kern table when no GPOS kerning
 
 ## Installation
@@ -80,6 +81,10 @@ go test -v ./harfbuzz-tests/...
 
 # Run a single test file
 HB_TEST_FILE="arabic-fallback-shaping.tests" go test -v -run TestSingleFile ./harfbuzz-tests/
+
+# Glyph flags against hb-shape --show-flags, with and without the
+# produce flags (see harfbuzz-tests/README.md)
+go test -run 'TestHarfBuzzFlag(Default)?Tests' -v ./harfbuzz-tests/
 ```
 
 ### HarfBuzz compatibility
