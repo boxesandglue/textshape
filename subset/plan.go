@@ -309,10 +309,23 @@ func (p *Plan) createGlyphMapping() {
 		}
 	}
 
-	// Build unicode->new GID mapping
+	// Build unicode->new GID mapping: the requested codepoints and, when
+	// glyphs are requested, every codepoint that cmap maps to one of them.
+	// HarfBuzz equivalent: hb-subset-plan.cc:282-346
+	// (_populate_unicodes_to_retain, the branch for requested glyphs)
 	if p.cmap != nil {
 		for cp := range p.input.unicodes {
 			if oldGID, ok := p.cmap.Lookup(ot.Codepoint(cp)); ok {
+				if newGID, ok := p.glyphMap[oldGID]; ok {
+					p.unicodeMap[cp] = newGID
+				}
+			}
+		}
+		if len(p.input.glyphs) > 0 {
+			for cp, oldGID := range p.cmap.CollectMapping() {
+				if !p.input.glyphs[oldGID] {
+					continue
+				}
 				if newGID, ok := p.glyphMap[oldGID]; ok {
 					p.unicodeMap[cp] = newGID
 				}

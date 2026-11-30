@@ -78,6 +78,11 @@ const (
 	// into the content stream: the viewer looks the CIDs up in the
 	// charset. It has no effect on a name-keyed font.
 	FlagCFFIdentityCharset
+
+	// FlagNoPruneUnicodeRanges keeps the OS/2 ulUnicodeRange bits of the
+	// source font instead of clearing the bits of blocks without a
+	// retained codepoint, like HB_SUBSET_FLAGS_NO_PRUNE_UNICODE_RANGES.
+	FlagNoPruneUnicodeRanges
 )
 
 // NewInput creates a new subset input configuration.

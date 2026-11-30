@@ -18,25 +18,27 @@ type cmapMapping struct {
 func (p *Plan) Execute() ([]byte, error) {
 	builder := NewFontBuilder()
 
-	// Subset required tables
-	if err := p.subsetHead(builder); err != nil {
+	// glyf/loca before head: head gets the format of the new loca
+	// table (HarfBuzz writes head from the glyf subsetter).
+	hasGlyf := p.source.HasTable(ot.TagGlyf)
+	useShortLoca := false
+	if hasGlyf {
+		var err error
+		if useShortLoca, err = p.subsetGlyf(builder); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.subsetHead(builder, hasGlyf, useShortLoca); err != nil {
 		return nil, err
 	}
 	if err := p.subsetMaxp(builder); err != nil {
 		return nil, err
 	}
-	if err := p.subsetHhea(builder); err != nil {
-		return nil, err
-	}
 	if err := p.subsetHmtx(builder); err != nil {
 		return nil, err
 	}
-
-	// Subset glyf/loca if present (TrueType)
-	if p.source.HasTable(ot.TagGlyf) {
-		if err := p.subsetGlyf(builder); err != nil {
-			return nil, err
-		}
+	if err := p.subsetVmtx(builder); err != nil {
+		return nil, err
 	}
 
 	// Subset CFF if present (OpenType/CFF). A CFF table that cannot be
@@ -89,159 +91,15 @@ func (p *Plan) Execute() ([]byte, error) {
 	// Copy or subset optional tables
 	p.handleOptionalTables(builder)
 
+	// A table in the drop set is never written, whatever wrote it above.
+	// HarfBuzz equivalent: hb-subset.cc:194-197 (_should_drop_table)
+	for tag := range builder.tables {
+		if p.input.ShouldDropTable(tag) {
+			delete(builder.tables, tag)
+		}
+	}
+
 	return builder.Build()
-}
-
-// subsetHead subsets the head table.
-func (p *Plan) subsetHead(builder *FontBuilder) error {
-	data, err := p.source.TableData(ot.TagHead)
-	if err != nil {
-		return ErrMissingTable
-	}
-
-	// head is 54 bytes, copy it unchanged (checksumAdjustment will be fixed later)
-	newData := make([]byte, len(data))
-	copy(newData, data)
-
-	// Update indexToLocFormat based on output loca format
-	// We'll use long format (1) by default for simplicity
-	binary.BigEndian.PutUint16(newData[50:], 1)
-
-	builder.AddTable(ot.TagHead, newData)
-	return nil
-}
-
-// subsetMaxp subsets the maxp table.
-func (p *Plan) subsetMaxp(builder *FontBuilder) error {
-	data, err := p.source.TableData(ot.TagMaxp)
-	if err != nil {
-		return ErrMissingTable
-	}
-
-	newData := make([]byte, len(data))
-	copy(newData, data)
-
-	// Update numGlyphs
-	binary.BigEndian.PutUint16(newData[4:], uint16(p.numOutputGlyphs))
-
-	builder.AddTable(ot.TagMaxp, newData)
-	return nil
-}
-
-// subsetHhea subsets the hhea table.
-func (p *Plan) subsetHhea(builder *FontBuilder) error {
-	data, err := p.source.TableData(ot.TagHhea)
-	if err != nil {
-		return ErrMissingTable
-	}
-
-	newData := make([]byte, len(data))
-	copy(newData, data)
-
-	// Update numberOfHMetrics (we'll have one per glyph for simplicity)
-	binary.BigEndian.PutUint16(newData[34:], uint16(p.numOutputGlyphs))
-
-	builder.AddTable(ot.TagHhea, newData)
-	return nil
-}
-
-// subsetHmtx subsets the hmtx table.
-// When axes are pinned (instancing), HVAR deltas are applied to the advances.
-func (p *Plan) subsetHmtx(builder *FontBuilder) error {
-	if p.hmtx == nil {
-		return ErrMissingTable
-	}
-
-	// Build new hmtx with one longHorMetric per glyph
-	newData := make([]byte, p.numOutputGlyphs*4)
-
-	for newGID := 0; newGID < p.numOutputGlyphs; newGID++ {
-		oldGID, ok := p.reverseMap[ot.GlyphID(newGID)]
-		if !ok {
-			// Empty glyph slot (only happens with FlagRetainGIDs)
-			continue
-		}
-
-		// Use instanced advance if available (includes HVAR deltas)
-		var advance uint16
-		if p.IsInstanced() {
-			advance = p.GetInstancedAdvance(oldGID)
-		} else {
-			advance = p.hmtx.GetAdvanceWidth(oldGID)
-		}
-		_, lsb := p.hmtx.GetMetrics(oldGID)
-
-		off := newGID * 4
-		binary.BigEndian.PutUint16(newData[off:], advance)
-		binary.BigEndian.PutUint16(newData[off+2:], uint16(lsb))
-	}
-
-	builder.AddTable(ot.TagHmtx, newData)
-	return nil
-}
-
-// subsetGlyf subsets the glyf and loca tables.
-// When instancing (axes are pinned), gvar deltas are applied to glyph outlines.
-func (p *Plan) subsetGlyf(builder *FontBuilder) error {
-	if p.glyf == nil {
-		return ErrMissingTable
-	}
-
-	// Build new glyf and loca
-	var glyfData []byte
-	offsets := make([]uint32, p.numOutputGlyphs+1)
-
-	for newGID := 0; newGID < p.numOutputGlyphs; newGID++ {
-		offsets[newGID] = uint32(len(glyfData))
-
-		oldGID, ok := p.reverseMap[ot.GlyphID(newGID)]
-		if !ok {
-			// Empty glyph slot
-			continue
-		}
-
-		glyphBytes := p.glyf.GetGlyphBytes(oldGID)
-		if glyphBytes == nil {
-			continue
-		}
-
-		// Apply gvar deltas when instancing
-		if p.IsInstanced() && len(glyphBytes) >= 10 {
-			numberOfContours := int16(glyphBytes[0])<<8 | int16(glyphBytes[1])
-			if numberOfContours > 0 {
-				// Simple glyph - parse points and apply deltas
-				points, _, err := ot.ParseSimpleGlyph(glyphBytes)
-				if err == nil && len(points) > 0 {
-					// Use GetGlyphDeltasWithCoords for proper IUP interpolation
-					xDeltas, yDeltas := p.GetGlyphDeltasWithCoords(oldGID, len(points), points)
-					if xDeltas != nil && yDeltas != nil {
-						glyphBytes = ot.InstanceSimpleGlyph(glyphBytes, xDeltas, yDeltas)
-					}
-				}
-			}
-			// Composite glyphs: component transforms may need adjustment
-			// but for now we just pass them through unchanged
-		}
-
-		// Remap composite glyph component IDs
-		glyphBytes = ot.RemapComposite(glyphBytes, p.glyphMap)
-
-		glyfData = append(glyfData, glyphBytes...)
-
-		// Pad to 2-byte boundary (required for loca)
-		for len(glyfData)%2 != 0 {
-			glyfData = append(glyfData, 0)
-		}
-	}
-	offsets[p.numOutputGlyphs] = uint32(len(glyfData))
-
-	// Build loca table (long format)
-	locaData := ot.BuildLoca(offsets, false)
-
-	builder.AddTable(ot.TagGlyf, glyfData)
-	builder.AddTable(ot.TagLoca, locaData)
-
-	return nil
 }
 
 // subsetCmap subsets the cmap table.
@@ -500,40 +358,58 @@ func (p *Plan) handleOptionalTables(builder *FontBuilder) {
 		}
 	}
 
-	// Copy OS/2 if present (important for metrics)
-	if !p.input.ShouldDropTable(ot.TagOS2) && p.source.HasTable(ot.TagOS2) {
-		if data, err := p.source.TableData(ot.TagOS2); err == nil {
-			builder.AddTable(ot.TagOS2, data)
+	p.subsetOS2(builder)
+
+	// Variation tables. Without instancing (no axis in
+	// user_axes_location), fvar, avar, MVAR, cvar and STAT are copied
+	// unchanged; cvar is a hint table and goes with FlagNoHinting. With
+	// instancing, textshape pins every axis (all_axes_pinned), so fvar,
+	// avar, MVAR and cvar are dropped; STAT is subset by HarfBuzz then,
+	// which is not ported yet (textshape#8), so it is dropped as well.
+	// HarfBuzz equivalent: hb-subset.cc:194-235 (_should_drop_table),
+	// hb-subset-table-var.cc (fvar, avar, cvar, MVAR),
+	// hb-subset.cc:291-293 (STAT)
+	if !p.input.HasPinnedAxes() {
+		for _, tag := range []ot.Tag{ot.TagFvar, ot.TagAvar, ot.TagMvar, ot.TagSTAT} {
+			p.copyTable(builder, tag)
+		}
+		if p.input.Flags&FlagNoHinting == 0 {
+			p.copyTable(builder, ot.TagCvar)
 		}
 	}
-
-	// Variation tables - drop when instanced (axes pinned), otherwise pass through
-	variationTables := []ot.Tag{
-		ot.TagFvar,
-		ot.TagAvar,
-		ot.TagHvar,
-		ot.TagVvar,
-		ot.TagGvar,
-		ot.TagSTAT,
-		ot.TagMvar,
-		ot.TagCvar,
+	// gvar is subset to the retained glyphs; dropped when instancing
+	// (all_axes_pinned).
+	// HarfBuzz equivalent: hb-subset-table-var.cc (gvar),
+	// hb-ot-var-gvar-table.hh:428-436 (gvar_GVAR::subset)
+	if !p.IsInstanced() && !p.input.ShouldDropTable(ot.TagGvar) && p.source.HasTable(ot.TagGvar) {
+		if p.input.ShouldPassThrough(ot.TagGvar) {
+			p.copyTable(builder, ot.TagGvar)
+		} else if src, err := p.source.TableData(ot.TagGvar); err == nil {
+			if out := p.subsetGvar(src); out != nil {
+				builder.AddTable(ot.TagGvar, out)
+			}
+		}
 	}
+	// HVAR and VVAR are subset to the retained glyphs; dropped when
+	// instancing (all_axes_pinned).
+	// HarfBuzz equivalent: hb-subset-table-var.cc (HVAR, VVAR)
 	if !p.IsInstanced() {
-		// Keep variation tables if not instancing
-		for _, tag := range variationTables {
-			if p.input.ShouldDropTable(tag) {
+		for _, t := range []struct {
+			tag      ot.Tag
+			vertical bool
+		}{{ot.TagHvar, false}, {ot.TagVvar, true}} {
+			if p.input.ShouldDropTable(t.tag) || !p.source.HasTable(t.tag) {
 				continue
 			}
-			if p.input.ShouldPassThrough(tag) || p.input.Flags&FlagPassUnrecognized != 0 {
-				if p.source.HasTable(tag) {
-					if data, err := p.source.TableData(tag); err == nil {
-						builder.AddTable(tag, data)
-					}
+			if p.input.ShouldPassThrough(t.tag) {
+				p.copyTable(builder, t.tag)
+			} else if src, err := p.source.TableData(t.tag); err == nil {
+				if out := p.subsetHVARVVAR(src, t.vertical); out != nil {
+					builder.AddTable(t.tag, out)
 				}
 			}
 		}
 	}
-	// When instanced, variation tables are dropped (not copied)
 
 	// gasp is copied unchanged, also without hinting; name and post are
 	// subset. PassThroughTable copies any of them unchanged.

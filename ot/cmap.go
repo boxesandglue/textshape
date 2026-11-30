@@ -197,6 +197,21 @@ func (c *Cmap) LookupVariation(cp Codepoint, vs Codepoint) (GlyphID, bool) {
 	return 0, false
 }
 
+// CollectVariationSelectors returns the variation selectors of the format
+// 14 subtable, nil without one.
+// HarfBuzz equivalent: hb-ot-cmap-table.hh (CmapSubtableFormat14::
+// collect_variation_selectors)
+func (c *Cmap) CollectVariationSelectors() []rune {
+	if c.format14 == nil {
+		return nil
+	}
+	vs := make([]rune, 0, len(c.format14.records))
+	for _, r := range c.format14.records {
+		vs = append(vs, rune(r.varSelector))
+	}
+	return vs
+}
+
 // --- Format 0: Byte encoding table (legacy, 8-bit only) ---
 
 type cmapFormat0 struct {

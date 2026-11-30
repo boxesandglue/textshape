@@ -417,6 +417,19 @@ func parseDeltaSetIndexMap(data []byte) (*DeltaSetIndexMap, error) {
 	}, nil
 }
 
+// ParseDeltaSetIndexMap parses a DeltaSetIndexMap (format 0 or 1).
+func ParseDeltaSetIndexMap(data []byte) (*DeltaSetIndexMap, error) {
+	return parseDeltaSetIndexMap(data)
+}
+
+// MapCount returns the number of entries of the map; 0 for a nil map.
+func (dm *DeltaSetIndexMap) MapCount() uint32 {
+	if dm == nil {
+		return 0
+	}
+	return dm.mapCount
+}
+
 // Map returns the variation index for a glyph.
 // Returns 16.16 format: (outer << 16) | inner
 func (dm *DeltaSetIndexMap) Map(glyph uint32) uint32 {
