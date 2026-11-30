@@ -2,7 +2,6 @@ package subset
 
 import (
 	"encoding/binary"
-	"math"
 	"sort"
 
 	"github.com/boxesandglue/textshape/ot"
@@ -40,17 +39,21 @@ func (p *Plan) nameIDClosure() {
 	if !p.input.ShouldDropTable(ot.TagSTAT) {
 		p.statCollectNameIDs()
 	}
-	if !p.IsInstanced() {
+	// HarfBuzz equivalent: hb-subset-plan.cc:439-440
+	if !p.allAxesPinned {
 		p.fvarCollectNameIDs()
 	}
 	p.layoutNameIDClosure()
 }
 
 // layoutNameIDClosure adds the name IDs of the FeatureParams of the
-// retained GSUB and GPOS features.
-// HarfBuzz equivalent: hb-subset-plan-layout.cc:335-350 (layout_nameid_closure),
-// hb-ot-layout-gsubgpos.hh:5763-5773 (GSUBGPOS::collect_name_ids) and
-// hb-ot-layout-common.hh:799-803 (Feature::collect_name_ids)
+// retained GSUB and GPOS features: of the alternate that replaces a
+// feature (and of the original, when a catch-all record restores it), and
+// of the alternates in the retained FeatureVariation records.
+// HarfBuzz equivalent: hb-subset-plan-layout.cc:463-484 (layout_nameid_closure),
+// hb-ot-layout-gsubgpos.hh:6994-7023 (GSUBGPOS::collect_name_ids),
+// hb-ot-layout-common.hh:6221-6234 (FeatureVariations::collect_name_ids)
+// and :822-826 (Feature::collect_name_ids)
 func (p *Plan) layoutNameIDClosure() {
 	for _, tl := range []struct {
 		tag  ot.Tag
@@ -60,11 +63,32 @@ func (p *Plan) layoutNameIDClosure() {
 		if p.shouldDropTable(tl.tag) || tl.t == nil || tl.plan == nil {
 			continue
 		}
+		vs := tl.plan.vars
 		for i, tag := range tl.t.featureTags {
 			if _, ok := tl.plan.features[i]; !ok {
 				continue
 			}
-			p.featureParamsCollectNameIDs(tag, tl.t.featureParamsBytes(i, tag))
+			if sub, ok := vs.substitutes[i]; ok && vs.catchAll[i] {
+				p.featureParamsCollectNameIDs(tag, tl.t.featureParamsOf(tl.t.feature(i), tag))
+				p.featureParamsCollectNameIDs(tag, tl.t.featureParamsOf(sub, tag))
+				continue
+			}
+			p.featureParamsCollectNameIDs(tag, tl.t.featureParamsOf(vs.featureOf(tl.t, i), tag))
+		}
+		if !p.allAxesPinned && tl.t.fv != nil {
+			for r, rec := range tl.t.fv.records {
+				if vs.recordCondIdxMap != nil {
+					if _, ok := vs.recordCondIdxMap[r]; !ok {
+						continue
+					}
+				}
+				for _, s := range rec.substitutions {
+					if _, ok := tl.plan.features[s.featureIndex]; ok {
+						tag := tl.t.featureTag(s.featureIndex)
+						p.featureParamsCollectNameIDs(tag, tl.t.featureParamsOf(s.feature, tag))
+					}
+				}
+			}
 		}
 	}
 }
@@ -107,127 +131,74 @@ func (p *Plan) featureParamsCollectNameIDs(tag ot.Tag, b []byte) {
 // HarfBuzz equivalent: hb-ot-stat-table.hh:518-537 (STAT::collect_name_ids),
 // :562-571 (STAT::sanitize) and :60-69 (axis_value_is_outside_axis_range)
 func (p *Plan) statCollectNameIDs() {
-	data, err := p.source.TableData(ot.TagSTAT)
-	if err != nil || len(data) < 20 {
+	t := p.parseSTAT()
+	if t == nil {
 		return
 	}
-	u16 := func(off int) uint16 { return binary.BigEndian.Uint16(data[off:]) }
-	u32 := func(off int) uint32 { return binary.BigEndian.Uint32(data[off:]) }
-	// sanitize: version 1.x with minor > 0, both arrays in range.
-	if u16(0) != 1 || u16(2) == 0 {
-		return
+	for i := 0; i < t.designAxisCount; i++ {
+		p.addNameID(t.u16(t.designAxesOffset + i*8 + 4))
 	}
-	designAxisCount := int(u16(6))
-	designAxesOffset := int(u32(8))
-	axisValueCount := int(u16(12))
-	axisValuesOffset := int(u32(14))
-	if designAxesOffset+designAxisCount*8 > len(data) || axisValuesOffset+axisValueCount*2 > len(data) {
-		return
-	}
-
-	// get_design_axes uses a record size of 8 regardless of designAxisSize.
-	axisTag := func(axisIndex int) ot.Tag {
-		if axisIndex >= designAxisCount {
-			return 0 // Null (StatAxisRecord)
-		}
-		return ot.Tag(u32(designAxesOffset + axisIndex*8))
-	}
-	for i := 0; i < designAxisCount; i++ {
-		p.addNameID(u16(designAxesOffset + i*8 + 4))
-	}
-
-	location := p.userAxesLocation()
-	outside := func(tag ot.Tag, value float32) bool {
-		pinned, ok := location[tag]
-		if !ok {
-			return false
-		}
-		// user_axes_location holds a point for a pinned axis.
-		v := float64(value)
-		return v < pinned || v > pinned
-	}
-	fixed := func(off int) float32 { return float32(int32(u32(off))) / 65536 }
-
-	for i := 0; i < axisValueCount; i++ {
-		rel := int(u16(axisValuesOffset + i*2))
-		if rel == 0 {
-			continue // Null AxisValue: format 0, not kept
-		}
-		off := axisValuesOffset + rel
-		if off+8 > len(data) {
-			continue // neutered by sanitize
-		}
-		format := u16(off)
-		keep := false
-		switch format {
-		case 1, 2, 3:
-			// AxisValueFormat1-3: axisIndex at 2, value (F1, F3) or
-			// nominalValue (F2) at 8.
-			if off+12 > len(data) {
-				continue
-			}
-			keep = !outside(axisTag(int(u16(off+2))), fixed(off+8))
-		case 4:
-			axisCount := int(u16(off + 2))
-			if off+8+axisCount*6 > len(data) {
-				continue
-			}
-			keep = true
-			for j := 0; j < axisCount; j++ {
-				rec := off + 8 + j*6
-				if outside(axisTag(int(u16(rec))), fixed(rec+2)) {
-					keep = false
-					break
-				}
-			}
-		}
-		if keep {
-			p.addNameID(u16(off + 6)) // valueNameID
+	for _, v := range p.statAxisValues(t) {
+		if v.keep {
+			p.addNameID(v.nameID)
 		}
 	}
-
-	p.addNameID(u16(18)) // elidedFallbackNameID
+	p.addNameID(t.u16(18)) // elidedFallbackNameID
 }
 
-// userAxesLocation returns the pinned axes that the font's fvar has, each
-// clamped to the axis range (plan->user_axes_location with points only).
-// HarfBuzz equivalent: hb-subset-input.cc:503-515 (hb_subset_input_pin_axis_location)
-func (p *Plan) userAxesLocation() map[ot.Tag]float64 {
-	location := make(map[ot.Tag]float64, len(p.input.pinnedAxes))
-	if p.fvar == nil {
-		return location
-	}
-	for tag, value := range p.input.pinnedAxes {
-		axis, ok := p.fvar.FindAxis(tag)
-		if !ok {
-			continue
-		}
-		v := float64(value)
-		v = math.Min(math.Max(v, float64(axis.MinValue)), float64(axis.MaxValue)) // hb_clamp
-		location[tag] = v
-	}
-	return location
-}
-
-// fvarCollectNameIDs adds the name IDs of the fvar axes and named
-// instances. Instancing in textshape always produces a full instance
-// (fvar is dropped and this is not called), so no axis or instance is
-// filtered.
-// HarfBuzz equivalent: hb-ot-var-fvar-table.hh:388-414 (fvar::collect_name_ids)
+// fvarCollectNameIDs adds the name IDs of the fvar axes that are not
+// pinned and of the named instances inside the axis ranges.
+// HarfBuzz equivalent: hb-ot-var-fvar-table.hh:385-414 (fvar::collect_name_ids)
 func (p *Plan) fvarCollectNameIDs() {
 	if p.fvar == nil || !p.fvar.HasData() {
 		return
 	}
 	for _, axis := range p.fvar.AxisInfos() {
+		if r, ok := p.userAxesLocation[axis.Tag]; ok && r.IsPoint() {
+			continue
+		}
 		p.addNameID(axis.NameID)
 	}
 	hasPostScriptNameID := p.fvar.HasPostScriptNameIDs()
 	for _, inst := range p.fvar.NamedInstances() {
+		if !p.keepFvarInstance(inst) {
+			continue
+		}
 		p.addNameID(inst.SubfamilyNameID)
 		if hasPostScriptNameID && inst.PostScriptNameID != nameIDInvalid {
 			p.addNameID(inst.PostScriptNameID)
 		}
 	}
+}
+
+// keepFvarInstance reports whether a named instance lies inside the axis
+// ranges: on the location of a pinned axis, inside the range of the
+// others.
+// HarfBuzz equivalent: InstanceRecord::keep_instance in
+// hb-ot-var-fvar-table.hh:68-87, axis_coord_pinned_or_within_axis_range
+// in :40-56
+func (p *Plan) keepFvarInstance(inst ot.NamedInstance) bool {
+	if len(p.userAxesLocation) == 0 {
+		return true
+	}
+	for i, coord := range inst.Coords {
+		tag, ok := p.axesOldIndexTagMap[i]
+		if !ok {
+			return false
+		}
+		r, ok := p.userAxesLocation[tag]
+		if !ok {
+			continue
+		}
+		if r.IsPoint() {
+			if r.Min != coord {
+				return false
+			}
+		} else if coord < r.Min || coord > r.Max {
+			return false
+		}
+	}
+	return true
 }
 
 // nameRecord is a NameRecord of the name table.

@@ -241,7 +241,7 @@ func TestCFF2InstanceAgainstHBSubset(t *testing.T) {
 					for _, a := range axes {
 						v := float32(math.Round(float64(loc(a))*100) / 100)
 						spec = append(spec, fmt.Sprintf("%s=%g", a.Tag, v))
-						input.PinAxisLocation(a.Tag, v)
+						input.PinAxisLocation(font, a.Tag, v)
 					}
 					for _, g := range set.gids {
 						input.AddGlyph(ot.GlyphID(g))

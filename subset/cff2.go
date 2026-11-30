@@ -97,8 +97,22 @@ func (p *Plan) subsetCFF2() ([]byte, error) {
 	if len(c.FDArray) == 0 {
 		return nil, fmt.Errorf("CFF2: empty FDArray")
 	}
+	// HarfBuzz equivalent: hb-subset-cff2.cc:1213-1214 (pinned)
+	if p.IsInstanced() && p.allAxesPinned {
+		return p.instanceCFF2(oldGID, fdmap, fdSelect, nil)
+	}
+	// Partial instances: some axes pinned or limited, others kept.
+	// Without a variation store the CharStrings are only flattened.
+	// HarfBuzz equivalent: hb-subset-cff2.cc:1221-1226
 	if p.IsInstanced() {
-		return p.instanceCFF2(oldGID, fdmap, fdSelect)
+		var inst *cff2InstancingPlan
+		if c.VarStore != nil {
+			var err error
+			if inst, err = newCFF2InstancingPlan(c, p); err != nil {
+				return nil, err
+			}
+		}
+		return p.instanceCFF2(oldGID, fdmap, fdSelect, inst)
 	}
 
 	newVars := func(fd int) *csVarState {
@@ -187,7 +201,12 @@ func (p *Plan) subsetCFF2() ([]byte, error) {
 	for i, old := range fdmap {
 		privateDicts[i] = cff2PrivateDictBytes(c.FDArray[old].PrivateOps, len(localSubrs[i]) > 0)
 	}
-	return serializeCFF2(c, fdmap, fdSelect, charStrings, globalSubrs, localSubrs, privateDicts, true), nil
+	var varStore []byte
+	if c.VarStore != nil {
+		varStore = binary.BigEndian.AppendUint16(nil, uint16(len(c.VarStoreData)))
+		varStore = append(varStore, c.VarStoreData...)
+	}
+	return serializeCFF2(c, fdmap, fdSelect, charStrings, globalSubrs, localSubrs, privateDicts, varStore), nil
 }
 
 // planCFF2FDSelect returns the FDSelect of the subset, format 3 or, with
@@ -281,14 +300,9 @@ func cff2PrivateDictBytes(ops []ot.DictOp, hasSubrs bool) []byte {
 // DICTs have fixed widths, so the DICT sizes do not depend on them.
 // HarfBuzz equivalent: OT::cff2::accelerator_subset_t::serialize in
 // hb-subset-cff2.cc:1790-1926
-func serializeCFF2(c *ot.CFF2, fdmap []int, fdSelect []byte, charStrings, globalSubrs [][]byte, localSubrs [][][]byte, privateDicts [][]byte, keepVarStore bool) []byte {
+func serializeCFF2(c *ot.CFF2, fdmap []int, fdSelect []byte, charStrings, globalSubrs [][]byte, localSubrs [][][]byte, privateDicts [][]byte, varStore []byte) []byte {
 	charStringsINDEX := buildINDEXCount(charStrings, 4)
 	globalSubrsINDEX := buildINDEXCount(globalSubrs, 4)
-	var varStore []byte
-	if c.VarStore != nil && keepVarStore {
-		varStore = binary.BigEndian.AppendUint16(nil, uint16(len(c.VarStoreData)))
-		varStore = append(varStore, c.VarStoreData...)
-	}
 
 	// The Private DICTs and their local subrs, deduplicated in packing
 	// order (the last Font DICT first). An empty Private DICT is no

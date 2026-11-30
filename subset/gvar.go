@@ -100,8 +100,8 @@ func (g *gvarTable) glyphVarData(gid ot.GlyphID) []byte {
 // each glyph's data padded to an even length) when the padded data fits
 // in 0x1FFFE bytes. The .notdef glyph has no data unless
 // FlagNotdefOutline is set, as its outline is emptied.
-// HarfBuzz equivalent: hb-ot-var-gvar-table.hh:428-546 (gvar_GVAR::subset,
-// without the avar2 culling and the instancing branch)
+// HarfBuzz equivalent: hb-ot-var-gvar-table.hh:449-600 (gvar_GVAR::subset
+// without the instancing branch)
 func (p *Plan) subsetGvar(src []byte) []byte {
 	g := parseGvarTable(src, p.source.NumGlyphs())
 	if g == nil {
@@ -112,9 +112,39 @@ func (p *Plan) subsetGvar(src []byte) []byte {
 		glyphs = glyphs[1:]
 	}
 
+	// avar2 partial instancing: cull the tuple variations whose region
+	// falls outside the reachable final-coordinate ranges; rewritten
+	// glyph data is kept per new glyph ID, untouched glyphs are copied.
+	var culled map[ot.GlyphID][]byte
+	if p.hasAvar2 && len(p.avar2ReachableRanges) > 0 {
+		culled = make(map[ot.GlyphID][]byte)
+		var sharedTuples []int16
+		if n := int(g.axisCount) * int(g.sharedTupleCount); n > 0 && g.sharedTuples != 0 {
+			sharedTuples = make([]int16, n)
+			for i := range sharedTuples {
+				sharedTuples[i] = int16(binary.BigEndian.Uint16(g.data[int(g.sharedTuples)+2*i:]))
+			}
+		}
+		for _, sg := range glyphs {
+			b := g.glyphVarData(sg.oldGID)
+			if len(b) < tupleVariationDataMinSize {
+				continue
+			}
+			if out, changed := p.cullTupleVariations(b, int(g.axisCount), sharedTuples); changed {
+				culled[sg.newGID] = out
+			}
+		}
+	}
+	varData := func(sg subsetGlyph) []byte {
+		if b, ok := culled[sg.newGID]; ok {
+			return b
+		}
+		return g.glyphVarData(sg.oldGID)
+	}
+
 	subsetDataSize, paddingSize := 0, 0
 	for _, sg := range glyphs {
-		n := len(g.glyphVarData(sg.oldGID))
+		n := len(varData(sg))
 		if n%2 != 0 {
 			n++
 			paddingSize++
@@ -169,7 +199,7 @@ func (p *Plan) subsetGvar(src []byte) []byte {
 		for ; last < gid; last++ {
 			putOffset(last+1, glyphOffset)
 		}
-		b := g.glyphVarData(sg.oldGID)
+		b := varData(sg)
 		copy(out[dataOff+glyphOffset:], b)
 		glyphOffset += len(b)
 		if !longOffset && len(b)%2 != 0 {
@@ -182,4 +212,70 @@ func (p *Plan) subsetGvar(src []byte) []byte {
 		putOffset(last+1, glyphOffset)
 	}
 	return out
+}
+
+// cullTupleVariations rewrites the variation data of a glyph without the
+// tuples whose region a partial avar2 instance can never reach. changed is
+// false when nothing is culled or the data is malformed (the original is
+// kept); out is empty when every tuple died.
+// HarfBuzz equivalent: TupleVariationData::cull_tuple_variations in
+// hb-ot-var-common.hh:1597-1681
+func (p *Plan) cullTupleVariations(data []byte, axisCount int, sharedTuples []int16) (out []byte, changed bool) {
+	var sharedIndices []int
+	it, ok := newTupleIterator(data, 0, axisCount, &sharedIndices)
+	if !ok {
+		return nil, false // no tuples or malformed: keep original
+	}
+	serializedBase := it.serializedBase()
+	sharedPointsEnd := it.serializedData()
+	if serializedBase > len(data) || sharedPointsEnd < serializedBase || sharedPointsEnd > len(data) {
+		return nil, false
+	}
+	type keptTuple struct{ header, data []byte }
+	var kept []keptTuple
+	total := 0
+	for {
+		headerSize := it.currentTupleSize
+		dataSize := it.dataSize()
+		tupleData := it.serializedData()
+		if tupleData < serializedBase || dataSize > len(data)-tupleData {
+			return nil, false // malformed: keep original
+		}
+		region, ok := it.unpackAxisTuples(sharedTuples, p.axesOldIndexTagMap)
+		if !ok {
+			return nil, false
+		}
+		total++
+		if !avar2RegionIsDead(region, p.avar2ReachableRanges) {
+			kept = append(kept, keptTuple{data[it.current : it.current+headerSize], data[tupleData : tupleData+dataSize]})
+		}
+		if !it.moveToNext() {
+			break
+		}
+	}
+	if len(kept) == total {
+		return nil, false // nothing to cull
+	}
+	if len(kept) == 0 {
+		return []byte{}, true // everything culled: no variation data
+	}
+	headersSize := 0
+	for _, k := range kept {
+		headersSize += len(k.header)
+	}
+	dataOffset := tupleVariationDataMinSize + headersSize
+	count := uint16(len(kept))
+	if binary.BigEndian.Uint16(data)&tupleSharedPointNumbers != 0 {
+		count |= tupleSharedPointNumbers
+	}
+	out = binary.BigEndian.AppendUint16(nil, count)
+	out = binary.BigEndian.AppendUint16(out, uint16(dataOffset))
+	for _, k := range kept {
+		out = append(out, k.header...)
+	}
+	out = append(out, data[serializedBase:sharedPointsEnd]...)
+	for _, k := range kept {
+		out = append(out, k.data...)
+	}
+	return out, true
 }

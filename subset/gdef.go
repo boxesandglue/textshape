@@ -2,6 +2,7 @@ package subset
 
 import (
 	"encoding/binary"
+	"errors"
 
 	"github.com/boxesandglue/textshape/ot"
 )
@@ -9,7 +10,7 @@ import (
 // subsetGDEF subsets the GDEF table. It returns nil when every part of
 // the table is empty after subsetting; the table is then left out, like
 // hb-subset does when GDEF::subset returns false.
-// HarfBuzz equivalent: OT/Layout/GDEF/GDEF.hh:658-744 (GDEFVersion1_2::subset),
+// HarfBuzz equivalent: OT/Layout/GDEF/GDEF.hh:658-760 (GDEFVersion1_2::subset),
 // hb-subset-table.hh:178-182 (table subsetted to empty)
 //
 // GDEF has to be subset before GPOS: it sets hasGDEFVarStore, which the
@@ -21,14 +22,26 @@ func (p *Plan) subsetGDEF() ([]byte, error) {
 	}
 	major, minor := g.Version()
 
-	// The variation store: with instancing every axis is pinned (see
-	// Plan.instancing), so HarfBuzz' all_axes_pinned branch applies and
-	// the offset becomes null. Partial instancing (item_vars.instantiate)
-	// is not supported.
+	// The variation store: a full instance takes HarfBuzz'
+	// all_axes_pinned branch, the offset becomes null. A partial instance
+	// instances the store and maps the layout variation indices on to
+	// it, before the ligature carets and GPOS read them.
 	var varStore []byte
 	hasVarStore := false
-	if minor >= 3 && !p.instancing() && g.VarStore() != nil {
-		varStore, hasVarStore = subsetItemVariationStore(g.VarStore().Data(), p.gdefVarStoreInnerMaps)
+	if minor >= 3 && g.VarStore() != nil {
+		switch {
+		case p.allAxesPinned:
+		case p.IsInstanced():
+			var iv itemVariations
+			if !iv.instantiate(g.VarStore().Data(), p, true, true, p.gdefVarStoreInnerMaps) {
+				return nil, errGDEFInstance
+			}
+			varStore, hasVarStore = iv.serializeItemVarStore(p.axisTags)
+			p.remapVarIdxAfterInstantiation(iv.varIdxMap)
+		default:
+			store := g.VarStore().Data()
+			varStore, hasVarStore = subsetItemVariationStore(store, p.gdefVarStoreInnerMaps, p.collectDeadRegions(store))
+		}
 	}
 
 	markGlyphSets, hasMarkGlyphSets := (*otObj)(nil), false
@@ -290,4 +303,27 @@ func (p *Plan) subsetMarkGlyphSets() (o *otObj, ok bool) {
 		binary.BigEndian.PutUint32(data[4+4*i:], uint32(off))
 	}
 	return &otObj{data: data}, true
+}
+
+// errGDEFInstance is returned when the GDEF variation store cannot be
+// instanced; HarfBuzz fails the subset then (check_success).
+var errGDEFInstance = errors.New("subset: GDEF variation store cannot be instanced")
+
+// remapVarIdxAfterInstantiation maps the new variation indices of the
+// layout variation index map on to the instanced store: an index whose
+// row is gone (all zeros, or no store left) becomes "no variations".
+// The map of the plan stays as it is.
+// HarfBuzz equivalent: OT/Layout/GDEF/GDEF.hh:1122-1140
+// (GDEF::remap_varidx_after_instantiation)
+func (p *Plan) remapVarIdxAfterInstantiation(varIdxMap map[uint32]uint32) {
+	m := make(map[uint32]varIdxDelta, len(p.layoutVariationIdxDeltaMap))
+	for old, v := range p.layoutVariationIdxDeltaMap {
+		if n, ok := varIdxMap[v.varIdx]; ok {
+			v.varIdx = n
+		} else {
+			v.varIdx = noVariationsIndex
+		}
+		m[old] = v
+	}
+	p.layoutVariationIdxDeltaMap = m
 }

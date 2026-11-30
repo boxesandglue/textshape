@@ -206,6 +206,64 @@ func (vs *ItemVariationStore) GetDelta(varIdx uint32, coords []int) float64 {
 	return vs.getVarDataDelta(dataSet.data, int(inner), coords)
 }
 
+// GetDeltaFloat32 returns the delta of a variation index at the
+// normalized coordinates computed in float like HarfBuzz' default
+// get_delta<float>: float region scalars, accumulated in float. An index
+// outside the store gives 0.
+// HarfBuzz equivalent: ItemVariationStore::get_delta in
+// hb-ot-layout-common.hh:3660-3709, VarData::_get_delta in :3143-3190
+func (vs *ItemVariationStore) GetDeltaFloat32(varIdx uint32, coords []int) float32 {
+	if vs == nil {
+		return 0
+	}
+	outer := int(varIdx >> 16)
+	inner := int(varIdx & 0xFFFF)
+	if outer >= len(vs.dataSets) {
+		return 0
+	}
+	varData := vs.dataSets[outer].data
+	if len(varData) < 6 {
+		return 0
+	}
+	itemCount := int(binary.BigEndian.Uint16(varData[0:]))
+	wordSizeCount := binary.BigEndian.Uint16(varData[2:])
+	count := int(binary.BigEndian.Uint16(varData[4:]))
+	if count == 0 || inner >= itemCount || len(varData) < 6+count*2 {
+		return 0
+	}
+	isLong := wordSizeCount&0x8000 != 0
+	wordCount := int(wordSizeCount & 0x7FFF)
+	rowSize := wordCount*2 + (count - wordCount)
+	if isLong {
+		rowSize = wordCount*4 + (count-wordCount)*2
+	}
+	rowOff := 6 + count*2 + inner*rowSize
+	if rowOff+rowSize > len(varData) {
+		return 0
+	}
+	row := varData[rowOff:]
+	var delta float32
+	for i := 0; i < count; i++ {
+		region := int(binary.BigEndian.Uint16(varData[6+i*2:]))
+		scalar := vs.regions.evaluateFloat32(region, coords)
+		var d int32
+		switch {
+		case isLong && i < wordCount:
+			d = int32(binary.BigEndian.Uint32(row[i*4:]))
+		case isLong:
+			d = int32(int16(binary.BigEndian.Uint16(row[wordCount*4+(i-wordCount)*2:])))
+		case i < wordCount:
+			d = int32(int16(binary.BigEndian.Uint16(row[i*2:])))
+		default:
+			d = int32(int8(row[wordCount*2+(i-wordCount)]))
+		}
+		if scalar != 0 {
+			delta += scalar * float32(d)
+		}
+	}
+	return delta
+}
+
 // RegionIndexCount returns the number of regions VarData major refers
 // to, 0 when there is no such VarData.
 // HarfBuzz equivalent: ItemVariationStore::get_region_index_count in
@@ -219,6 +277,30 @@ func (vs *ItemVariationStore) RegionIndexCount(major int) int {
 		return 0
 	}
 	return int(binary.BigEndian.Uint16(varData[4:]))
+}
+
+// VarDataCount returns the number of VarData subtables.
+// HarfBuzz equivalent: ItemVariationStore::get_sub_table_count in
+// hb-ot-layout-common.hh
+func (vs *ItemVariationStore) VarDataCount() int {
+	if vs == nil {
+		return 0
+	}
+	return len(vs.dataSets)
+}
+
+// RegionIndex returns the index into the region list of region i of
+// VarData major, -1 when there is no such region.
+// HarfBuzz equivalent: VarData::get_region_index in hb-ot-layout-common.hh
+func (vs *ItemVariationStore) RegionIndex(major, i int) int {
+	if i < 0 || i >= vs.RegionIndexCount(major) {
+		return -1
+	}
+	varData := vs.dataSets[major].data
+	if len(varData) < 6+(i+1)*2 {
+		return -1
+	}
+	return int(binary.BigEndian.Uint16(varData[6+i*2:]))
 }
 
 // RegionScalars returns the scalars of the first n regions VarData major

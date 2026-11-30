@@ -12,22 +12,26 @@ package subset
 //   - layout: GSUB, GPOS and GDEF of our subset are dumped with fontTools
 //     and compared with the dump of HarfBuzz's expected font. Glyphs are
 //     named glyph00000, glyph00001, ... so that differing post tables do
-//     not matter.
-//   - name, post: the tables of our subset must be byte-identical to
-//     those of HarfBuzz's expected font.
+//     not matter. This runs for suites with no_fonttools as well: the
+//     option only turns off the comparison with fontTools' subsetter,
+//     run-tests.py compares every case with its expected file (since
+//     2026-11-28, before the layout of those suites was not checked).
+//   - raw tables: the tables of hbSubsetRawTables (name, post, STAT,
+//     glyf, loca, hmtx, vmtx, maxp, cvt, cvar, gvar) of our subset must be
+//     byte-identical to those of HarfBuzz's expected font.
 //   - CFF: the CFF table is dumped with fontTools (charset, FDArray,
 //     FDSelect, Private DICTs, decompiled CharStrings and subroutines) and
-//     compared like the layout tables, also for suites with no_fonttools
-//     (HarfBuzz' run-tests.py compares the ttx dump regardless of it).
+//     compared like the layout tables.
 //     It is counted separately, see hbSubsetCFFKnownFailures.
 //   - tables: the tables of hbSubsetFontTables (variation tables and the
 //     tables that instancing changes, head, hhea, hmtx, maxp-dependent
 //     glyf, OS/2, ...) are dumped and compared the same way, counted
 //     separately in hbSubsetTablesKnownFailures.
 //
-// Suites with INSTANCES: run one case per instance (and IUP option), with
-// the instance applied like hb-subset --instance; the shape check shapes
-// the source font at the instance location.
+// Suites with INSTANCES: run one case per instance (and IUP option, IUP
+// as FlagOptimizeIUPDeltas like hb-subset --optimize), with the instance
+// applied like hb-subset --instance; the shape check shapes the source
+// font at the instance location.
 //   - shape: the subset text is shaped with the source font and with our
 //     subset; glyphs (mapped to new GIDs), clusters and positions must match.
 //     When they differ but our subset shapes like HarfBuzz's expected font,
@@ -39,7 +43,7 @@ package subset
 //	HB_SUBSET_DATA=dir        HarfBuzz test/subset/data directory
 //	HB_SUBSET_TEST=name       only run tests/<name>.tests
 //	HB_SUBSET_DIFF_DIR=dir    write expected/actual dumps of failing cases
-//	                          (name and post as raw .bin tables)
+//	                          (the raw tables as .bin files)
 //	HB_SUBSET_PLAN=1          log plan mismatches (glyph, lookup, feature counts)
 //	HB_TABLE_OUTPUT=1         print a per-file result table
 //
@@ -50,6 +54,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,6 +81,7 @@ var hbSubsetTestFiles = []string{
 	"layout.drop_feature",
 	"layout.duplicate_features",
 	"layout.empty_ligature_offset",
+	"layout.feature_dedup",
 	"layout.gdef",
 	"layout.gdef-attachlist",
 	"layout.gdef-varstore",
@@ -107,15 +113,22 @@ var hbSubsetTestFiles = []string{
 	// COLR suites are left out, textshape does not subset COLR.
 	"32bit_var_store",
 	"apply_cvar_delta",
+	"avar_input_precision",
 	"avar2_full_instance",
 	"avar2_null_varstore_partial_instance",
+	"avar2_region_endpoints",
+	"avar2_region_endpoints_negative",
 	"downgrade_cff2",
 	"empty_region_vardata",
+	"feature_params_alternate",
+	"feature_params_variations",
 	"feature_variation_instance_collect_lookups",
 	"feature_variations_partial_instance",
 	"full-font",
 	"full_instance",
 	"gdef_partial_instance",
+	"glyf_iup_large_contour",
+	"glyf_iup_retry",
 	"glyf_partial_instancing",
 	"glyf_partial_instancing_iup",
 	"hvar_partial_instance_implicit_map",
@@ -130,8 +143,10 @@ var hbSubsetTestFiles = []string{
 	"instantiate_cff2_update_metrics",
 	"instantiate_glyf",
 	"instantiate_gvar_padding",
+	"layout.feature_dedup_instance",
 	"mvar_full_instance",
 	"mvar_partial_instance",
+	"mvar_partial_instance_record_size",
 	"pin_all_at_default",
 	"post_apply_mvar_delta",
 	"retain-num-glyphs",
@@ -157,16 +172,56 @@ var hbSubsetTestFiles = []string{
 // instances (gdef/value_format_partial_instance, instantiate_gvar_padding),
 // name is not updated for instances (STAT/fvar name IDs).
 // post_apply_mvar_delta passes since MVAR is applied (2026-11-28).
+//
+// Since 2026-11-28 (C1 of textshape#8) axis ranges and instances that
+// leave axes unpinned are partial instances, which Execute rejects with
+// ErrPartialInstancingNotSupported until they are ported. Before, the
+// unpinned axes were pinned to their default, which made a static font
+// where hb-subset keeps the axes. Since C2 (2026-11-28) the harness lets
+// Execute write partial instances (partialInstancingForTests): GDEF,
+// GPOS, HVAR/VVAR and MVAR are instanced like hb-subset. Since C5
+// (2026-11-29) every table is ported and Execute writes partial
+// instances for every caller (the error and the switch are gone). The layout
+// failures of partial instances are the FeatureVariations
+// (feature_variation*: conditions not instanced, C4; instantiate_cff2_partial:
+// AdobeVFPrototype keeps the glyphs of its FeatureVariations, see
+// hbSubsetPlanKnownFailures) and glyf with IUP (glyf_partial_instancing_iup,
+// C3).
+// Since glyf, loca, hmtx, vmtx and maxp are compared byte by byte
+// (2026-11-28), avar2_full_instance (avar version 2 not read) and
+// layout.gsub3 (the cmap 14 glyphs, see hbSubsetPlanKnownFailures) fail
+// on them.
+// Since C3 (2026-11-28) gvar, cvar and cvt are compared byte by byte as
+// well and the IUP_OPTIONS cases run (FlagOptimizeIUPDeltas), which
+// doubles the counts of the suites with IUP_OPTIONS Yes. gvar and cvar of
+// partial instances match everywhere except: avar2_null_varstore_partial_instance
+// (hb-subset takes the avar2 path, normalized_coords stays empty and gvar
+// is only subset and culled; maxp keeps the source values, C4) and
+// glyf_partial_instancing_iup "wght=200:300:500,wdth=80:90", whose
+// expected files are stale: the suite is not in HarfBuzz' meson.build,
+// and hb-subset main writes the glyf of textshape, byte by byte, not
+// that of the expected file.
+// Since C4b (2026-11-28) FeatureVariations are instanced like hb-subset:
+// records outside the new axis ranges are dropped before the closure,
+// alternates at the new default replace the default features, a
+// catch-all record restores them, conditions are renormalized; alternates
+// keep their FeatureParams and name IDs (HarfBuzz main fd0c6c9a6,
+// d89fa9446). Every feature_variation*, feature_params_* and
+// instance_feature_variations case passes. The layout check runs for
+// no_fonttools suites too since then, which adds the avar2 cases.
+// Since C4c1 (2026-11-28) avar version 2 is read and applied in full
+// (map_coords_2_14, map_coords_16_16 with the avar2 deltas):
+// avar2_full_instance passes. Partial instances of avar2 fonts are
+// normalized without avar until C4c2 ports has_avar2.
+// Since C4c2 (2026-11-28) avar2 partial instances follow hb-subset
+// (has_avar2: intermediate ranges, reachable ranges and self-contained
+// pins, hidden pinned axes in fvar, avar version 2 with offset
+// compensation, unreachable regions and tuples culled in MVAR, HVAR,
+// GDEF and gvar): every avar2_* suite passes.
 var hbSubsetKnownFailures = map[string]int{
-	"empty_region_vardata":                       1,
-	"feature_variation_instance_collect_lookups": 1,
-	"feature_variations_partial_instance":        2,
-	"gdef_partial_instance":                      1,
-	"instance_feature_variations":                1,
-	"instantiate_cff2_partial":                   4,
-	"instantiate_gvar_padding":                   1,
-	"layout.notonastaliqurdu":                    4,
-	"value_format_partial_instance":              2,
+	"glyf_partial_instancing_iup": 4,
+	"layout.gsub3":                2,
+	"layout.notonastaliqurdu":     4,
 }
 
 // hbSubsetPlanKnownFailures lists the number of cases per suite whose plan
@@ -178,9 +233,12 @@ var hbSubsetKnownFailures = map[string]int{
 //
 // Baseline 2026-11-28: instance_feature_variations wght=400 misses the
 // glyphs of the FeatureVariations substitutions at the instance.
+// instantiate_cff2_partial (partial instances run since C2 of
+// textshape#8): the closure keeps the glyphs of FeatureVariation records
+// whose conditions cannot match in the new axis ranges (C4).
+// Both pass since C4b (2026-11-28).
 var hbSubsetPlanKnownFailures = map[string]int{
-	"instance_feature_variations": 1,
-	"layout.gsub3":                1,
+	"layout.gsub3": 1,
 }
 
 // hbSubsetCFFKnownFailures lists the number of cases per suite whose CFF
@@ -215,8 +273,10 @@ var hbSubsetLayoutTables = []string{"GDEF", "GSUB", "GPOS"}
 // whole font; this is the part of it the variation work touches.
 // checkSumAdjustment and modified are removed from the head dump (see
 // stripHBSubsetHeadDump), checkSumAdjustment depends on every table.
+// gvar and cvar are compared byte by byte (hbSubsetRawTables) since C3 of
+// textshape#8.
 var hbSubsetFontTables = []string{
-	"fvar", "avar", "STAT", "MVAR", "HVAR", "VVAR", "gvar", "cvar",
+	"fvar", "avar", "STAT", "MVAR", "HVAR", "VVAR",
 	"glyf", "CFF2", "hmtx", "vmtx", "hhea", "vhea", "OS/2", "head", "BASE",
 }
 
@@ -235,35 +295,41 @@ var hbSubsetFontTables = []string{
 // the instantiate_cff2* suites fail only on STAT, and so do the two
 // cases of downgrade_cff2 (2026-11-28, HarfBuzz main d7964c5c1: hhea and
 // vhea from the outline bounds of the instance).
-// Remaining: CFF2 of
-// partial instances, the instancing branches of fvar/avar/STAT (partial
-// instances, STAT of full instances) and of glyf (bounding boxes, side
-// bearings, maxp) are not ported (textshape#8), and layout.gsub3 "*"
-// misses the cmap 14 glyphs (see hbSubsetPlanKnownFailures).
+// STAT is subset for instances (2026-11-28), byte-identical, which makes
+// the instantiate_cff2* and downgrade_cff2 suites pass. Full instances of
+// glyf fonts (2026-11-28): every glyph recompiled with the gvar deltas,
+// bounding boxes, hmtx/vmtx from the phantom points, head and maxp from
+// the instanced glyphs. Remaining: avar2_full_instance (avar version 2 is
+// not read), instance_feature_variations wght=400 (the plan misses the
+// FeatureVariations glyphs, see hbSubsetPlanKnownFailures), and
+// layout.gsub3 "*" misses the cmap 14 glyphs.
+//
+// Partial instances (since C2 of textshape#8, 2026-11-28): HVAR, VVAR and
+// MVAR are instanced, hhea takes the typographic metrics of OS/2 with
+// their MVAR deltas; glyf, hmtx, head and maxp follow the instanced
+// glyphs at the new default as for full instances. gvar and cvar are
+// instanced since C3 and compared byte by byte (see
+// hbSubsetKnownFailures). Not ported yet: fvar and avar of partial
+// instances (C4, every partial case), partial CFF2
+// (instantiate_cff2_partial, C5), avar2 (avar2_*, C4); the glyph IDs of
+// the FeatureVariations fonts shift (instantiate_cff2_partial HVAR, see
+// hbSubsetPlanKnownFailures); glyf_partial_instancing_iup has stale
+// expected files (see hbSubsetKnownFailures).
+//
+// Since C4a of textshape#8 (2026-11-28) fvar and avar (version 1) of
+// partial instances are subset to the new axis ranges like hb-subset:
+// every partial instance of an avar version 1 font matches. Remaining:
+// partial CFF2 (instantiate_cff2_partial, C5, since C4b only the CFF2
+// table) and the stale glyf_partial_instancing_iup files; avar2 passes
+// since C4c2.
+// Since C5 (2026-11-29) partial CFF2 instances follow hb-subset main
+// (cff2_instancing_plan_t: each VarData instanced with identity rows,
+// blends folded and rewritten, Private DICT folds error-compensated,
+// absolute rounding with delta columns): instantiate_cff2_partial passes,
+// its CFF2 tables are byte-identical.
 var hbSubsetTablesKnownFailures = map[string]int{
-	"apply_cvar_delta":                           4,
-	"avar2_full_instance":                        1,
-	"empty_region_vardata":                       1,
-	"feature_variation_instance_collect_lookups": 1,
-	"feature_variations_partial_instance":        2,
-	"full_instance":                              4,
-	"gdef_partial_instance":                      1,
-	"instance_comp_glyph_empty_child":            1,
-	"instance_feature_variations":                2,
-	"instance_no_double_free":                    2,
-	"downgrade_cff2":                             2,
-	"instantiate_base":                           1,
-	"instantiate_cff2":                           1,
-	"instantiate_cff2_partial":                   4,
-	"instantiate_cff2_tsb":                       1,
-	"instantiate_cff2_update_metrics":            2,
-	"instantiate_glyf":                           4,
-	"instantiate_gvar_padding":                   1,
-	"layout.gsub3":                               2,
-	"mvar_full_instance":                         2,
-	"pin_all_at_default":                         2,
-	"post_apply_mvar_delta":                      1,
-	"value_format_partial_instance":              2,
+	"glyf_partial_instancing_iup": 4,
+	"layout.gsub3":                2,
 }
 
 // stripHBSubsetHeadDump removes checkSumAdjustment and modified from a
@@ -280,8 +346,10 @@ func stripHBSubsetHeadDump(dump string) string {
 	return sb.String()
 }
 
-// hbSubsetRawTables are the tables compared byte by byte.
-var hbSubsetRawTables = []ot.Tag{ot.TagName, ot.TagPost}
+// hbSubsetRawTables are the tables compared byte by byte. STAT is copied
+// or, for instances, subset like hb-subset does (2026-11-28); glyf, loca,
+// hmtx, vmtx and maxp match too, also for full instances (2026-11-28).
+var hbSubsetRawTables = []ot.Tag{ot.TagName, ot.TagPost, ot.TagSTAT, ot.TagGlyf, ot.TagLoca, ot.TagHmtx, ot.TagMaxp, ot.TagVmtx, ot.TagCvt, ot.TagCvar, ot.TagGvar}
 
 // hbSubsetDumpScript dumps tables of fonts with fontTools. It reads a
 // manifest of "font<TAB>dump<TAB>tags" lines, tags comma separated.
@@ -347,7 +415,6 @@ type hbSubsetCase struct {
 	iupOpt   bool   // --optimize (IUP_OPTIONS: Yes)
 
 	skip     string // reason, empty if the case runs
-	noDump   bool   // no_fonttools: no layout dump comparison
 	err      string // subsetting error
 	outFont  string // path of our subset
 	expDump  string
@@ -664,48 +731,89 @@ func hbSubsetTags(value string) ([]ot.Tag, bool) {
 
 // applyHBSubsetInstance maps the value of hb-subset --instance to an
 // Input. It returns the variations at which the source font has to be
-// shaped to match the instance, or the part of the spec that has no
-// equivalent yet.
-// HarfBuzz equivalent: util/helper-subset.hh (parse_instancing_spec),
-// hb-subset-input.cc (hb_subset_axis_range_from_string)
-func applyHBSubsetInstance(input *Input, font *ot.Font, spec string) (vars []ot.Variation, unsupported string, err error) {
-	for _, part := range strings.FieldsFunc(spec, func(r rune) bool { return r == ',' || r == ' ' }) {
+// shaped to match the new default of the instance.
+// HarfBuzz equivalent: util/helper-subset.hh:37-112 (parse_instancing_spec)
+func applyHBSubsetInstance(input *Input, font *ot.Font, spec string) (vars []ot.Variation, err error) {
+	fields := strings.FieldsFunc(spec, func(r rune) bool { return r == ',' || r == ' ' })
+	for _, part := range fields {
 		name, value, ok := strings.Cut(part, "=")
 		if !ok {
-			return nil, "", fmt.Errorf("value not specified for axis %q", part)
+			return nil, fmt.Errorf("value not specified for axis %q", part)
 		}
 		if name == "*" {
 			if value != "drop" {
-				return nil, "", fmt.Errorf("failed parsing axis position at %q", value)
+				return nil, fmt.Errorf("failed parsing axis position at %q", value)
 			}
 			if !input.PinAllAxesToDefault(font) {
-				return nil, "", fmt.Errorf("failed pinning all axes to default")
+				return nil, fmt.Errorf("failed pinning all axes to default")
 			}
 			continue
 		}
 		tags, ok := hbSubsetTags(name)
 		if !ok {
-			return nil, "", fmt.Errorf("failed parsing axis tag at %q", name)
+			return nil, fmt.Errorf("failed parsing axis tag at %q", name)
 		}
 		tag := tags[0]
 		if value == "drop" {
 			if !input.PinAxisToDefault(font, tag) {
-				return nil, "", fmt.Errorf("cannot pin axis %q, not present in fvar", name)
+				return nil, fmt.Errorf("cannot pin axis %q, not present in fvar", name)
 			}
 			continue
 		}
-		if strings.Contains(value, ":") {
-			// hb_subset_input_set_axis_range with min < max.
-			return nil, part, nil
-		}
-		v, err := strconv.ParseFloat(value, 32)
+		lo, hi, def, err := hbSubsetAxisRangeFromString(value)
 		if err != nil {
-			return nil, "", fmt.Errorf("axis %q: %v", name, err)
+			return nil, fmt.Errorf("axis %q: %v", name, err)
 		}
-		input.PinAxisLocation(tag, float32(v))
-		vars = append(vars, ot.Variation{Tag: tag, Value: float32(v)})
+		if !input.SetAxisRange(font, tag, lo, hi, def) {
+			return nil, fmt.Errorf("cannot pin axis %q, not present in fvar", name)
+		}
+		r, _ := input.AxisRange(tag)
+		vars = append(vars, ot.Variation{Tag: tag, Value: r.Default})
 	}
-	return vars, "", nil
+	return vars, nil
+}
+
+// hbSubsetAxisRangeFromString parses an axis value of --instance: a
+// position, min:max or min:default:max, an empty part is NaN.
+// HarfBuzz equivalent: hb_subset_axis_range_from_string in
+// hb-subset-input.cc:620-690
+func hbSubsetAxisRangeFromString(str string) (lo, hi, def float32, err error) {
+	nan := float32(math.NaN())
+	parse := func(v string) (float32, error) {
+		if v == "" {
+			return nan, nil
+		}
+		f, err := strconv.ParseFloat(v, 64)
+		return float32(f), err
+	}
+	parts := strings.Split(str, ":")
+	switch len(parts) {
+	case 1:
+		if str == "drop" {
+			return nan, nan, nan, nil
+		}
+		f, err := strconv.ParseFloat(str, 64)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		return float32(f), float32(f), float32(f), nil
+	case 2:
+		if lo, err = parse(parts[0]); err != nil {
+			return
+		}
+		hi, err = parse(parts[1])
+		return lo, hi, nan, err
+	case 3:
+		if lo, err = parse(parts[0]); err != nil {
+			return
+		}
+		if def, err = parse(parts[1]); err != nil {
+			return
+		}
+		hi, err = parse(parts[2])
+		return lo, hi, def, err
+	}
+	return 0, 0, 0, fmt.Errorf("failed parsing axis range %q", str)
 }
 
 func readHBProfile(path string) ([]string, error) {
@@ -753,20 +861,14 @@ func runHBSubsetCase(c *hbSubsetCase, dir string, index int) {
 	}
 	var vars []ot.Variation
 	if c.instance != "" {
-		var unsupported string
-		vars, unsupported, err = applyHBSubsetInstance(input, font, c.instance)
+		vars, err = applyHBSubsetInstance(input, font, c.instance)
 		if err != nil {
 			c.err = "instance: " + err.Error()
 			return
 		}
-		if unsupported != "" {
-			c.skip = "unsupported instance " + unsupported
-			return
-		}
 	}
 	if c.iupOpt {
-		c.skip = "unsupported flag --optimize"
-		return
+		input.Flags |= FlagOptimizeIUPDeltas
 	}
 	runes, err := hbSubsetRunes(c.subset)
 	if err != nil {
@@ -1018,15 +1120,6 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		noDump := false
-		for _, o := range suite.options {
-			if o == "no_fonttools" {
-				// The expected font differs from fontTools' subsetter or
-				// is not readable by it: only the byte comparison and the
-				// shape check run.
-				noDump = true
-			}
-		}
 		for _, font := range suite.fonts {
 			ext := filepath.Ext(font)
 			base := strings.TrimSuffix(font, ext)
@@ -1063,7 +1156,6 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 									hbSubsetInstanceName(in.spec, in.iup), ext)),
 							instance: in.spec,
 							iupOpt:   in.iup,
-							noDump:   noDump,
 						})
 					}
 				}
@@ -1086,10 +1178,7 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 		if c.skip != "" || c.outFont == "" {
 			continue
 		}
-		tags := "CFF "
-		if !c.noDump {
-			tags = strings.Join(hbSubsetLayoutTables, ",") + "," + tags
-		}
+		tags := strings.Join(hbSubsetLayoutTables, ",") + ",CFF "
 		tags += "," + strings.Join(hbSubsetFontTables, ",")
 		c.expDump = filepath.Join(tmp, fmt.Sprintf("case%04d.expected.txt", i))
 		c.actDump = filepath.Join(tmp, fmt.Sprintf("case%04d.actual.txt", i))
@@ -1146,11 +1235,9 @@ func TestHarfBuzzSubsetTests(t *testing.T) {
 				c.err = "dump missing"
 			} else {
 				es, as := splitHBDump(string(exp)), splitHBDump(string(act))
-				if !c.noDump {
-					for _, tag := range hbSubsetLayoutTables {
-						if es[tag] != as[tag] {
-							c.badTabs = append(c.badTabs, tag)
-						}
+				for _, tag := range hbSubsetLayoutTables {
+					if es[tag] != as[tag] {
+						c.badTabs = append(c.badTabs, tag)
 					}
 				}
 				c.cffBad = es["CFF"] != as["CFF"]

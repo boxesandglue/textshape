@@ -71,8 +71,10 @@ func sortedLookupIndices(lookups map[int]int) []int {
 // subsetLayoutContext holds the visit counters of hb_subset_layout_context_t.
 // HarfBuzz equivalent: hb-ot-layout-common.hh:111-168
 type subsetLayoutContext struct {
+	p                 *Plan
 	t                 *layoutTable
 	lp                *layoutPlan
+	vs                *layoutVarState
 	keepScript        func(ot.Tag) bool
 	scriptCount       int
 	langsysCount      int
@@ -118,15 +120,15 @@ func (c *subsetLayoutContext) serializeIndexArray(indices []uint16) []byte {
 	return b
 }
 
-// featureParamsSize returns the size of the FeatureParams table of a
-// feature with the given tag, or 0 when HarfBuzz does not keep it.
+// featureParamsOf returns the FeatureParams table of a feature for the
+// tag of the feature index it serves, or nil when HarfBuzz does not keep
+// it (no FeatureParams, or a tag without a known parameter format).
 // HarfBuzz equivalent: hb-ot-layout-common.hh:731-742 (FeatureParams::subset)
-func (t *layoutTable) featureParamsBytes(featureIndex int, tag ot.Tag) []byte {
-	f := t.feature(featureIndex)
-	if f.featureParams == 0 || featureIndex >= len(t.featureOffs) {
+func (t *layoutTable) featureParamsOf(f *layoutFeature, tag ot.Tag) []byte {
+	if f.featureParams == 0 {
 		return nil
 	}
-	off := t.featureOffs[featureIndex] + int(f.featureParams)
+	off := f.offset + int(f.featureParams)
 	size := 0
 	switch {
 	case tag == ot.MakeTag('s', 'i', 'z', 'e'):
@@ -146,9 +148,10 @@ func (t *layoutTable) featureParamsBytes(featureIndex int, tag ot.Tag) []byte {
 }
 
 // subsetFeatureList writes the FeatureList: the features of the plan in
-// their original order, lookup indices remapped.
-// HarfBuzz equivalent: hb-ot-layout-common.hh:946-968 (RecordListOfFeature::subset)
-// and :805-826 (Feature::subset)
+// their original order, lookup indices remapped; a feature with an
+// alternate at the new default location is replaced by it.
+// HarfBuzz equivalent: hb-ot-layout-common.hh:980-1006 (RecordListOfFeature::subset),
+// :885-908 (Record::subset) and :828-858 (Feature::subset)
 func (c *subsetLayoutContext) subsetFeatureList() []byte {
 	var tags []ot.Tag
 	var tables [][]byte
@@ -157,22 +160,8 @@ func (c *subsetLayoutContext) subsetFeatureList() []byte {
 			continue
 		}
 		tag := c.t.featureTag(i)
-		var lookups []uint16
-		for _, l := range c.t.feature(i).lookups {
-			if n, ok := c.lp.lookups[int(l)]; ok {
-				lookups = append(lookups, uint16(n))
-			}
-		}
-		indexArray := c.serializeIndexArray(lookups)
-		params := c.t.featureParamsBytes(i, tag)
-		table := make([]byte, 2, 2+len(indexArray)+len(params))
-		if params != nil {
-			binary.BigEndian.PutUint16(table, uint16(2+len(indexArray)))
-		}
-		table = append(table, indexArray...)
-		table = append(table, params...)
 		tags = append(tags, tag)
-		tables = append(tables, table)
+		tables = append(tables, c.subsetFeatureTable(c.vs.featureOf(c.t, i), tag))
 	}
 	return buildRecordList(tags, tables)
 }
@@ -376,15 +365,13 @@ func (p *Plan) serializeLayout(t *layoutTable, lp *layoutPlan, lookups []layoutL
 		}
 	}
 
-	c := &subsetLayoutContext{t: t, lp: lp, keepScript: p.input.ShouldKeepScript}
+	c := &subsetLayoutContext{p: p, t: t, lp: lp, vs: lp.vars, keepScript: p.input.ShouldKeepScript}
 	featureList := c.subsetFeatureList()
 	scriptList := c.subsetScriptList()
 
-	// If all axes are pinned all feature variations are dropped; textshape
-	// pins every axis when it instances (instancing of FeatureVariations
-	// is textshape#8).
+	// If all axes are pinned all feature variations are dropped.
 	var featureVars []byte
-	if t.version >= 0x00010001 && !p.input.HasPinnedAxes() {
+	if t.version >= 0x00010001 && !p.allAxesPinned {
 		featureVars = c.subsetFeatureVariations()
 	}
 	headerSize := 10
@@ -412,172 +399,4 @@ func (p *Plan) serializeLayout(t *layoutTable, lp *layoutPlan, lookups []layoutL
 		out = append(out, featureVars...)
 	}
 	return out, nil
-}
-
-// subsetFeatureVariations writes the FeatureVariations of the source
-// table without instancing: records after the last one whose
-// substitutions touch a retained feature are dropped; the others keep
-// their condition sets (only ConditionAxisRange conditions, copied
-// unchanged; the other formats are not subset by HarfBuzz) and their
-// substitutions of retained features, with the new feature indices and
-// remapped lookups. Feature tables of substitutions lose their
-// FeatureParams (Feature::subset is called without a tag). nil when no
-// record is left.
-// HarfBuzz equivalent: hb-ot-layout-common.hh:4834-4865 (FeatureVariations::subset),
-// :4728-4736 (FeatureVariationRecord::subset), :4643-4672
-// (FeatureTableSubstitution::subset), :4550-4560
-// (FeatureTableSubstitutionRecord::subset), :4467-4490 (ConditionSet::subset),
-// :4020-4054 (ConditionAxisRange::subset without axes_index_map)
-func (c *subsetLayoutContext) subsetFeatureVariations() []byte {
-	data := c.t.data
-	if len(data) < 14 {
-		return nil
-	}
-	fvOff := int(binary.BigEndian.Uint32(data[10:]))
-	if fvOff == 0 || fvOff+8 > len(data) || binary.BigEndian.Uint16(data[fvOff:]) != 1 {
-		return nil
-	}
-	recordCount := int(binary.BigEndian.Uint32(data[fvOff+4:]))
-	if fvOff+8+8*recordCount > len(data) {
-		return nil
-	}
-	u16 := func(off int) (int, bool) {
-		if off < 0 || off+2 > len(data) {
-			return 0, false
-		}
-		return int(binary.BigEndian.Uint16(data[off:])), true
-	}
-	u32 := func(off int) (int, bool) {
-		if off < 0 || off+4 > len(data) {
-			return 0, false
-		}
-		return int(binary.BigEndian.Uint32(data[off:])), true
-	}
-	type substRecord struct{ featureIndex, featureOff int }
-	// substitutions returns the records of the FeatureTableSubstitution
-	// of record i (absolute offsets), and its version.
-	substitutions := func(i int) (records []substRecord, version []byte, ok bool) {
-		rel, _ := u32(fvOff + 8 + 8*i + 4)
-		if rel == 0 {
-			return nil, nil, false
-		}
-		fts := fvOff + rel
-		if fts+6 > len(data) || binary.BigEndian.Uint16(data[fts:]) != 1 {
-			return nil, nil, false
-		}
-		n, _ := u16(fts + 4)
-		for k := 0; k < n; k++ {
-			fi, ok1 := u16(fts + 6 + 6*k)
-			fo, ok2 := u32(fts + 6 + 6*k + 2)
-			if !ok1 || !ok2 {
-				return nil, nil, false
-			}
-			records = append(records, substRecord{fi, fts + fo})
-		}
-		return records, data[fts : fts+4], true
-	}
-
-	keepUpTo := -1
-	for i := recordCount - 1; i >= 0; i-- {
-		recs, _, _ := substitutions(i)
-		intersects := false
-		for _, r := range recs {
-			if _, ok := c.lp.featuresWithDuplicates[r.featureIndex]; ok {
-				intersects = true
-				break
-			}
-		}
-		if intersects {
-			keepUpTo = i
-			break
-		}
-	}
-	if keepUpTo < 0 {
-		return nil
-	}
-	count := keepUpTo + 1
-
-	// Records first, then per record its ConditionSet with the conditions
-	// and its FeatureTableSubstitution with the feature tables.
-	out := make([]byte, 8+8*count)
-	binary.BigEndian.PutUint16(out, 1) // version 1.0
-	binary.BigEndian.PutUint32(out[4:], uint32(count))
-	for i := 0; i < count; i++ {
-		rec := 8 + 8*i
-		if csRel, _ := u32(fvOff + 8 + 8*i); csRel != 0 {
-			cs := fvOff + csRel
-			if n, ok := u16(cs); ok {
-				var conds [][]byte
-				for k := 0; k < n; k++ {
-					co, ok := u32(cs + 2 + 4*k)
-					if !ok {
-						break
-					}
-					// Condition::subset: only format 1 (ConditionAxisRange).
-					if f, ok := u16(cs + co); ok && f == 1 && cs+co+8 <= len(data) {
-						conds = append(conds, data[cs+co:cs+co+8])
-					}
-				}
-				if len(conds) > 0 {
-					binary.BigEndian.PutUint32(out[rec:], uint32(len(out)))
-					set := binary.BigEndian.AppendUint16(nil, uint16(len(conds)))
-					pos := 2 + 4*len(conds)
-					for _, cond := range conds {
-						set = binary.BigEndian.AppendUint32(set, uint32(pos))
-						pos += len(cond)
-					}
-					for _, cond := range conds {
-						set = append(set, cond...)
-					}
-					out = append(out, set...)
-				}
-			}
-		}
-		recs, version, ok := substitutions(i)
-		if !ok {
-			continue
-		}
-		var indices []uint16
-		var tables [][]byte
-		for _, r := range recs {
-			newIndex, ok := c.lp.featuresWithDuplicates[r.featureIndex]
-			if !ok {
-				continue
-			}
-			n, ok := u16(r.featureOff + 2)
-			if !ok {
-				continue
-			}
-			var lookups []uint16
-			for k := 0; k < n; k++ {
-				l, ok := u16(r.featureOff + 4 + 2*k)
-				if !ok {
-					break
-				}
-				if nl, ok := c.lp.lookups[l]; ok {
-					lookups = append(lookups, uint16(nl))
-				}
-			}
-			table := append([]byte{0, 0}, c.serializeIndexArray(lookups)...)
-			indices = append(indices, uint16(newIndex))
-			tables = append(tables, table)
-		}
-		if len(indices) == 0 {
-			continue
-		}
-		binary.BigEndian.PutUint32(out[rec+4:], uint32(len(out)))
-		fts := append([]byte(nil), version...)
-		fts = binary.BigEndian.AppendUint16(fts, uint16(len(indices)))
-		pos := 6 + 6*len(indices)
-		for k, idx := range indices {
-			fts = binary.BigEndian.AppendUint16(fts, idx)
-			fts = binary.BigEndian.AppendUint32(fts, uint32(pos))
-			pos += len(tables[k])
-		}
-		for _, tb := range tables {
-			fts = append(fts, tb...)
-		}
-		out = append(out, fts...)
-	}
-	return out
 }

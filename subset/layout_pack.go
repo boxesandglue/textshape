@@ -297,9 +297,11 @@ type varIdxDelta struct {
 }
 
 // copyDevice copies a Device table. nil means HarfBuzz writes a null
-// offset: an unknown format, or a VariationIndex that is not retained.
-// HarfBuzz equivalent: hb-ot-layout-common.hh:5103-5123 (Device::copy),
-// :4914-4918 (HintingDevice::copy), :4985-5003 (VariationDevice::copy)
+// offset: an unknown format, or a VariationIndex that is not retained or
+// was mapped to "no variations" by instancing (an instanced row of
+// zeros).
+// HarfBuzz equivalent: hb-ot-layout-common.hh:6616-6636 (Device::copy),
+// HintingDevice::copy, :6464-6486 (VariationDevice::copy)
 func (p *Plan) copyDevice(d *ot.Device) *otObj {
 	if d == nil {
 		return nil
@@ -309,7 +311,7 @@ func (p *Plan) copyDevice(d *ot.Device) *otObj {
 		return &otObj{data: append([]byte(nil), d.Raw()...)}
 	case ot.DeviceFormatVariationIndex:
 		v, ok := p.layoutVariationIdxDeltaMap[d.VarIdx]
-		if !ok {
+		if !ok || v.varIdx == noVariationsIndex {
 			return nil
 		}
 		o := &otObj{}
@@ -459,10 +461,23 @@ func sameValues(a, b *ot.ValueRecord) bool {
 	return da == db
 }
 
+// instancingVarIdxMap is the layout variation index map for the
+// instancing branch of effectiveValueFormat; it is never nil, like
+// HarfBuzz' &plan->layout_variation_idx_delta_map, also when GDEF has no
+// variation store.
+func (p *Plan) instancingVarIdxMap() map[uint32]varIdxDelta {
+	if p.layoutVariationIdxDeltaMap == nil {
+		return map[uint32]varIdxDelta{}
+	}
+	return p.layoutVariationIdxDeltaMap
+}
+
 // effectiveValueFormat drops the flags whose fields are not needed.
-// varIdxMap selects the instancing branch (update_var_flag).
-// HarfBuzz equivalent: OT/Layout/GPOS/ValueFormat.hh (ValueFormat::get_effective_format,
-// should_drop, update_var_flag)
+// A non-nil varIdxMap selects the instancing branch (update_var_flag):
+// a device stays only if its row is still variable, and a device whose
+// delta at the instance is not zero needs the base field to carry it.
+// HarfBuzz equivalent: OT/Layout/GPOS/ValueFormat.hh:197-224 (ValueFormat::get_effective_format),
+// :475-497 (should_drop, update_var_flag)
 func effectiveValueFormat(format uint16, vr *ot.ValueRecord, stripHints, stripEmpty bool, varIdxMap map[uint32]varIdxDelta) uint16 {
 	for _, flag := range valueFormatFlags {
 		if format&flag == 0 {
@@ -475,8 +490,13 @@ func effectiveValueFormat(format uint16, vr *ot.ValueRecord, stripHints, stripEm
 		}
 		if varIdxMap != nil && isDevice {
 			if d := deviceOf(vr, flag); d != nil {
-				if v, ok := varIdxMap[deviceVariationIndex(d)]; ok && v.varIdx != noVariationsIndex {
-					continue
+				if v, ok := varIdxMap[deviceVariationIndex(d)]; ok {
+					if v.delta != 0 {
+						format |= flag >> 4
+					}
+					if v.varIdx != noVariationsIndex {
+						continue
+					}
 				}
 			}
 			format &^= flag
@@ -511,25 +531,27 @@ func (p *Plan) stripHintsForValues() bool {
 	return strip
 }
 
-// instancing reports whether the plan pins variation axes
-// (c->plan->normalized_coords).
-func (p *Plan) instancing() bool { return len(p.normalizedCoords) > 0 }
-
 // copyValues appends the fields of vr that new format keeps; vr has the
-// source format. Device tables become links of o.
-// HarfBuzz equivalent: OT/Layout/GPOS/ValueFormat.hh (ValueFormat::copy_values,
-// copy_value, add_delta_to_value, copy_device)
+// source format. A base field only the new format has (for the delta of
+// a device at the instance) starts at 0. Device tables become links of
+// o.
+// HarfBuzz equivalent: OT/Layout/GPOS/ValueFormat.hh:236-282 (ValueFormat::copy_values),
+// copy_value, :370-381 (add_delta_to_value), copy_device
 func (p *Plan) copyValues(o *otObj, format, newFormat uint16, vr *ot.ValueRecord) {
 	if format == 0 {
 		return
 	}
 	valuePos := map[uint16]int{}
 	for _, flag := range valueFormatFlags[:4] {
-		if format&flag == 0 || newFormat&flag == 0 {
+		if newFormat&flag == 0 {
 			continue
 		}
+		var v int16
+		if format&flag != 0 {
+			v = valueOf(vr, flag)
+		}
 		valuePos[flag] = len(o.data)
-		o.u16(uint16(valueOf(vr, flag)))
+		o.u16(uint16(v))
 	}
 	if format&0x00F0 == 0 {
 		return
@@ -542,7 +564,11 @@ func (p *Plan) copyValues(o *otObj, format, newFormat uint16, vr *ot.ValueRecord
 		d := deviceOf(vr, dflag)
 		if pos, ok := valuePos[flag]; ok && d != nil {
 			if v, ok := p.layoutVariationIdxDeltaMap[deviceVariationIndex(d)]; ok {
-				o.setU16(pos, uint16(int(valueOf(vr, flag))+v.delta))
+				base := 0
+				if format&flag != 0 {
+					base = int(valueOf(vr, flag))
+				}
+				o.setU16(pos, uint16(base+v.delta))
 			}
 		}
 		if newFormat&dflag == 0 {

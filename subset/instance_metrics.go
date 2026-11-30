@@ -21,11 +21,16 @@ type mtxEntry struct {
 	sb      int
 }
 
-// headMaxpInfo is the font bounding box of the instanced glyphs.
-// HarfBuzz equivalent: head_maxp_info_t in hb-subset-plan.hh:51-73 (the
-// maxp fields belong to glyf)
+// headMaxpInfo is the font bounding box of the instanced glyphs and, for
+// glyf, the maxp maxima and whether every left side bearing equals xMin.
+// HarfBuzz equivalent: head_maxp_info_t in hb-subset-plan.hh:81-103
 type headMaxpInfo struct {
 	xMin, xMax, yMin, yMax int
+
+	maxPoints, maxContours                   uint
+	maxCompositePoints, maxCompositeContours uint
+	maxComponentElements, maxComponentDepth  uint
+	allXMinIsLsb                             bool
 }
 
 // noBounds marks a glyph whose bounds are unknown.

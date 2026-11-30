@@ -16,6 +16,11 @@ type cmapMapping struct {
 
 // Execute performs the subsetting operation and returns the new font data.
 func (p *Plan) Execute() ([]byte, error) {
+	// GDEF remaps the layout variation indices to its instanced store;
+	// start from the plan's map so that Execute can run again.
+	if p.layoutVariationIdxDeltaMapPlan != nil {
+		p.layoutVariationIdxDeltaMap = p.layoutVariationIdxDeltaMapPlan
+	}
 	builder := NewFontBuilder()
 
 	// glyf/loca before head: head gets the format of the new loca
@@ -378,6 +383,16 @@ func (p *Plan) handleOptionalTables(builder *FontBuilder) {
 			tagVDMX,
 		}
 		for _, tag := range hintingTables {
+			// cvt takes the cvar deltas of the new default location.
+			// HarfBuzz equivalent: hb-subset.cc:349-358
+			if tag == ot.TagCvt && p.source.HasTable(ot.TagCvar) && len(p.normalizedCoords) > 0 &&
+				!p.pinnedAtDefault && !p.input.ShouldPassThrough(ot.TagCvt) && !p.input.ShouldDropTable(ot.TagCvt) {
+				cvar, _ := p.source.TableData(ot.TagCvar)
+				if out := p.cvtWithCvarDeltas(cvar); out != nil {
+					builder.AddTable(ot.TagCvt, out)
+				}
+				continue
+			}
 			p.copyTable(builder, tag)
 		}
 	}
@@ -385,39 +400,92 @@ func (p *Plan) handleOptionalTables(builder *FontBuilder) {
 	p.subsetOS2(builder)
 
 	// Variation tables. Without instancing (no axis in
-	// user_axes_location), fvar, avar, MVAR, cvar and STAT are copied
-	// unchanged; cvar is a hint table and goes with FlagNoHinting. With
-	// instancing, textshape pins every axis (all_axes_pinned), so fvar,
-	// avar, MVAR and cvar are dropped; STAT is subset by HarfBuzz then,
-	// which is not ported yet (textshape#8), so it is dropped as well.
+	// user_axes_location), fvar, avar, MVAR and cvar are copied
+	// unchanged; cvar is a hint table and goes with FlagNoHinting. A full
+	// instance (all_axes_pinned) drops fvar, avar, MVAR and cvar. A
+	// partial instance subsets fvar and avar to the new axis ranges and
+	// instances MVAR and cvar.
 	// HarfBuzz equivalent: hb-subset.cc:194-235 (_should_drop_table),
-	// hb-subset-table-var.cc (fvar, avar, cvar, MVAR),
-	// hb-subset.cc:291-293 (STAT)
-	if !p.input.HasPinnedAxes() {
-		for _, tag := range []ot.Tag{ot.TagFvar, ot.TagAvar, ot.TagMvar, ot.TagSTAT} {
+	// hb-subset-table-var.cc (fvar, avar, cvar, MVAR)
+	// Under avar2 partial instancing without self-contained pins the plan
+	// has axis ranges but no normalized coordinates: fvar, avar and MVAR
+	// are subset, cvar is copied.
+	if len(p.userAxesLocation) == 0 {
+		for _, tag := range []ot.Tag{ot.TagFvar, ot.TagAvar, ot.TagMvar} {
 			p.copyTable(builder, tag)
 		}
 		if p.input.Flags&FlagNoHinting == 0 {
 			p.copyTable(builder, ot.TagCvar)
 		}
+	} else if !p.allAxesPinned {
+		if !p.input.ShouldDropTable(ot.TagFvar) && p.source.HasTable(ot.TagFvar) {
+			if p.input.ShouldPassThrough(ot.TagFvar) {
+				p.copyTable(builder, ot.TagFvar)
+			} else if src, err := p.source.TableData(ot.TagFvar); err == nil {
+				if out := p.subsetFvar(src); out != nil {
+					builder.AddTable(ot.TagFvar, out)
+				}
+			}
+		}
+		if !p.input.ShouldDropTable(ot.TagAvar) && p.source.HasTable(ot.TagAvar) {
+			if p.input.ShouldPassThrough(ot.TagAvar) {
+				p.copyTable(builder, ot.TagAvar)
+			} else if out := p.subsetAvar(); out != nil {
+				builder.AddTable(ot.TagAvar, out)
+			}
+		}
+		if !p.input.ShouldDropTable(ot.TagMvar) && p.source.HasTable(ot.TagMvar) {
+			if p.input.ShouldPassThrough(ot.TagMvar) {
+				p.copyTable(builder, ot.TagMvar)
+			} else if out := p.subsetMVAR(); out != nil {
+				builder.AddTable(ot.TagMvar, out)
+			}
+		}
+		if p.input.Flags&FlagNoHinting == 0 && !p.input.ShouldDropTable(ot.TagCvar) && p.source.HasTable(ot.TagCvar) {
+			// TODO in HarfBuzz as well: cull the cvar tuples outside
+			// avar2_reachable_ranges instead of passing it through.
+			if p.input.ShouldPassThrough(ot.TagCvar) || (p.hasAvar2 && !p.IsInstanced()) {
+				p.copyTable(builder, ot.TagCvar)
+			} else if src, err := p.source.TableData(ot.TagCvar); err == nil {
+				if out := p.subsetCvar(src); out != nil {
+					builder.AddTable(ot.TagCvar, out)
+				}
+			}
+		}
 	}
-	// gvar is subset to the retained glyphs; dropped when instancing
-	// (all_axes_pinned).
+	// STAT is copied without axis ranges and subset to them otherwise.
+	// HarfBuzz equivalent: hb-subset.cc:345-347
+	if len(p.userAxesLocation) == 0 || p.input.ShouldPassThrough(ot.TagSTAT) {
+		p.copyTable(builder, ot.TagSTAT)
+	} else if !p.input.ShouldDropTable(ot.TagSTAT) && p.source.HasTable(ot.TagSTAT) {
+		if out := p.subsetSTAT(); out != nil {
+			builder.AddTable(ot.TagSTAT, out)
+		}
+	}
+	// gvar is subset to the retained glyphs, instanced for partial
+	// instances and dropped for full instances (all_axes_pinned).
 	// HarfBuzz equivalent: hb-subset-table-var.cc (gvar),
-	// hb-ot-var-gvar-table.hh:428-436 (gvar_GVAR::subset)
-	if !p.IsInstanced() && !p.input.ShouldDropTable(ot.TagGvar) && p.source.HasTable(ot.TagGvar) {
+	// hb-ot-var-gvar-table.hh:449-457 (gvar_GVAR::subset)
+	if !p.allAxesPinned && !p.input.ShouldDropTable(ot.TagGvar) && p.source.HasTable(ot.TagGvar) {
 		if p.input.ShouldPassThrough(ot.TagGvar) {
 			p.copyTable(builder, ot.TagGvar)
 		} else if src, err := p.source.TableData(ot.TagGvar); err == nil {
-			if out := p.subsetGvar(src); out != nil {
+			var out []byte
+			if p.IsInstanced() {
+				out = p.instantiateGvar(src)
+			} else {
+				out = p.subsetGvar(src)
+			}
+			if out != nil {
 				builder.AddTable(ot.TagGvar, out)
 			}
 		}
 	}
-	// HVAR and VVAR are subset to the retained glyphs; dropped when
-	// instancing (all_axes_pinned).
-	// HarfBuzz equivalent: hb-subset-table-var.cc (HVAR, VVAR)
-	if !p.IsInstanced() {
+	// HVAR and VVAR are subset to the retained glyphs, and instanced for
+	// partial instances; dropped for full instances (all_axes_pinned).
+	// HarfBuzz equivalent: hb-subset-table-var.cc (HVAR, VVAR),
+	// hb-subset.cc:252-257 (_should_drop_table)
+	if !p.allAxesPinned {
 		for _, t := range []struct {
 			tag      ot.Tag
 			vertical bool

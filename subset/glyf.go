@@ -302,10 +302,15 @@ func (p *Plan) newToOldGIDs() []subsetGlyph {
 // populateSubsetGlyphs collects the glyphs of the subset. The .notdef
 // glyph is empty unless FlagNotdefOutline is set or the font is
 // instanced, simple glyphs lose their trailing padding, and with
-// FlagNoHinting the instructions are left out.
-// HarfBuzz equivalent: OT/glyf/glyf.hh:594-637 (_populate_subset_glyphs)
-func (p *Plan) populateSubsetGlyphs() []subsetGlyph {
-	glyphs := p.newToOldGIDs()
+// FlagNoHinting the instructions are left out. An instance recompiles
+// every glyph with the deltas applied; ok is false if a glyph fails.
+// HarfBuzz equivalent: OT/glyf/glyf.hh:688-740 (_populate_subset_glyphs)
+func (p *Plan) populateSubsetGlyphs() (glyphs []subsetGlyph, ok bool) {
+	glyphs = p.newToOldGIDs()
+	var sources [][]byte
+	if p.IsInstanced() {
+		sources = make([][]byte, len(glyphs))
+	}
 	for i := range glyphs {
 		g := &glyphs[i]
 		var src []byte
@@ -313,34 +318,20 @@ func (p *Plan) populateSubsetGlyphs() []subsetGlyph {
 			src = nil
 		} else {
 			src = trimGlyphPadding(p.glyf.GetGlyphBytes(g.oldGID))
-			if p.IsInstanced() {
-				src = p.instanceGlyphBytes(g.oldGID, src)
-			}
 		}
 		if p.input.Flags&FlagNoHinting != 0 {
 			g.destStart, g.destEnd = dropHintsBytes(src)
 		} else {
 			g.destStart = src
 		}
+		if sources != nil {
+			sources[i] = src
+		}
 	}
-	return glyphs
-}
-
-// instanceGlyphBytes applies the gvar deltas at the pinned location to a
-// simple glyph. Composite glyphs are passed through unchanged.
-func (p *Plan) instanceGlyphBytes(oldGID ot.GlyphID, glyphBytes []byte) []byte {
-	if glyphTypeOf(glyphBytes) != glyphSimple {
-		return glyphBytes
+	if sources != nil && !p.instanceGlyphs(glyphs, sources) {
+		return nil, false
 	}
-	points, _, err := ot.ParseSimpleGlyph(glyphBytes)
-	if err != nil || len(points) == 0 {
-		return glyphBytes
-	}
-	xDeltas, yDeltas := p.GetGlyphDeltasWithCoords(oldGID, len(points), points)
-	if xDeltas == nil || yDeltas == nil {
-		return glyphBytes
-	}
-	return ot.InstanceSimpleGlyph(glyphBytes, xDeltas, yDeltas)
+	return glyphs, true
 }
 
 // subsetGlyf writes the glyf and loca tables and returns whether loca is
@@ -352,7 +343,11 @@ func (p *Plan) subsetGlyf(builder *FontBuilder) (useShortLoca bool, err error) {
 	if p.glyf == nil {
 		return false, ErrMissingTable
 	}
-	glyphs := p.populateSubsetGlyphs()
+	glyphs, ok := p.populateSubsetGlyphs()
+	if !ok {
+		// HarfBuzz drops glyf when a glyph cannot be instanced.
+		return false, errGlyfInstancing
+	}
 
 	maxOffset := 0
 	for i := range glyphs {

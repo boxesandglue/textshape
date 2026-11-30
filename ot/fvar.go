@@ -150,12 +150,16 @@ func (f *Fvar) FindAxis(tag Tag) (AxisInfo, bool) {
 // axisInfoAt returns the axis info at the given index.
 func (f *Fvar) axisInfoAt(index int) AxisInfo {
 	off := f.axisOffset + index*20
+	// The minimum and maximum are ordered around the default.
+	// HarfBuzz equivalent: AxisRecord::get_axis_info and get_coordinates
+	// in hb-ot-var-fvar-table.hh:171-179, :207-213
+	def := fixed1616ToFloat(binary.BigEndian.Uint32(f.data[off+8:]))
 	return AxisInfo{
 		Index:        index,
 		Tag:          Tag(binary.BigEndian.Uint32(f.data[off:])),
-		MinValue:     fixed1616ToFloat(binary.BigEndian.Uint32(f.data[off+4:])),
-		DefaultValue: fixed1616ToFloat(binary.BigEndian.Uint32(f.data[off+8:])),
-		MaxValue:     fixed1616ToFloat(binary.BigEndian.Uint32(f.data[off+12:])),
+		MinValue:     min(def, fixed1616ToFloat(binary.BigEndian.Uint32(f.data[off+4:]))),
+		DefaultValue: def,
+		MaxValue:     max(def, fixed1616ToFloat(binary.BigEndian.Uint32(f.data[off+12:]))),
 		Flags:        AxisFlags(binary.BigEndian.Uint16(f.data[off+16:])),
 		NameID:       binary.BigEndian.Uint16(f.data[off+18:]),
 	}

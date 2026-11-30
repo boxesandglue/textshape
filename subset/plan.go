@@ -49,9 +49,12 @@ type Plan struct {
 	// order; the position is the new inner index
 	// (plan->gdef_varstore_inner_maps). hasGDEFVarStore tells whether the
 	// subset GDEF keeps its variation store; GDEF is subset before GPOS.
-	layoutVariationIdxDeltaMap map[uint32]varIdxDelta
-	gdefVarStoreInnerMaps      [][]uint16
-	hasGDEFVarStore            bool
+	// For partial instances GDEF maps the indices on to its instanced
+	// store; layoutVariationIdxDeltaMapPlan keeps the map of the plan.
+	layoutVariationIdxDeltaMap     map[uint32]varIdxDelta
+	layoutVariationIdxDeltaMapPlan map[uint32]varIdxDelta
+	gdefVarStoreInnerMaps          [][]uint16
+	hasGDEFVarStore                bool
 
 	// Parsed tables (cached for subsetting)
 	cmap    *ot.Cmap
@@ -74,8 +77,33 @@ type Plan struct {
 	// Instanced advance widths (computed when axes are pinned)
 	instancedAdvances map[ot.GlyphID]uint16
 
-	// Normalized coordinates for instancing (F2DOT14 format)
-	normalizedCoords []int
+	// Instancing (hb-subset-plan-member-list.hh:139-171,
+	// hb-subset-plan.hh:191-192), set by normalizeAxesLocation.
+	// userAxesLocation are the axis ranges of the input in design space
+	// without those that equal the fvar axis; axesLocation the same,
+	// normalized and mapped through avar; axesLocationPreAvar before avar
+	// (only with avar). normalizedCoords is the new default location in
+	// F2DOT14 for every fvar axis, nil without instancing.
+	userAxesLocation    map[ot.Tag]AxisRange
+	axesLocation        map[ot.Tag]triple
+	axesLocationPreAvar map[ot.Tag]triple
+	axesTripleDistances map[ot.Tag]tripleDistances
+	normalizedCoords    []int
+	// axesIndexMap maps the old fvar axis index to the new one of the
+	// axes that stay variable, axisTags lists them in fvar order;
+	// axesOldIndexTagMap maps every old axis index to its tag.
+	axesIndexMap       map[int]int
+	axesOldIndexTagMap map[int]ot.Tag
+	axisTags           []ot.Tag
+	allAxesPinned      bool
+	pinnedAtDefault    bool
+	// avar version 2 partial instancing (hb-subset-plan-member-list.hh:
+	// old_intermediates, avar2_reachable_ranges, avar2_self_contained;
+	// hb-subset-plan.hh has_avar2), see plan_avar2.go.
+	hasAvar2             bool
+	oldIntermediates     map[ot.Tag]triple
+	avar2ReachableRanges map[ot.Tag]triple
+	avar2SelfContained   map[ot.Tag]float64
 	// fontCoords are the normalized coordinates of a font set to the
 	// instance (hb_font_set_variations), F2DOT14.
 	fontCoords []int
@@ -121,6 +149,12 @@ func CreatePlan(font *ot.Font, input *Input) (*Plan, error) {
 		return nil, err
 	}
 
+	// The layout closure needs all_axes_pinned.
+	// HarfBuzz equivalent: hb-subset-plan.cc:866-869
+	if err := p.normalizeAxesLocation(); err != nil {
+		return nil, err
+	}
+
 	// Compute glyph closure
 	p.computeGlyphClosure()
 
@@ -131,8 +165,7 @@ func CreatePlan(font *ot.Font, input *Input) (*Plan, error) {
 		p.remapUsedMarkSets()
 	}
 
-	// Compute instanced advances if axes are pinned
-	if input.HasPinnedAxes() {
+	if p.IsInstanced() {
 		p.computeInstancedAdvances()
 	}
 
@@ -181,7 +214,6 @@ func (p *Plan) parseTables() error {
 		p.gsub, _ = ot.ParseGSUB(data)
 		if p.gsub != nil {
 			if t := parseLayoutTable(ot.TagGSUB, data); t != nil {
-				t.featureVars = p.gsub.GetFeatureVariations()
 				t.lookupIntersects = gsubLookupIntersects(p.gsub)
 				t.lookupContexts = gsubLookupContexts(p.gsub)
 				p.gsubTable = t
@@ -195,7 +227,6 @@ func (p *Plan) parseTables() error {
 		p.gpos, _ = ot.ParseGPOS(data)
 		if p.gpos != nil {
 			if t := parseLayoutTable(ot.TagGPOS, data); t != nil {
-				t.featureVars = p.gpos.GetFeatureVariations()
 				t.lookupIntersects = gposLookupIntersects(p.gpos)
 				t.lookupContexts = gposLookupContexts(p.gpos)
 				p.gposTable = t
@@ -453,70 +484,38 @@ func (p *Plan) Fvar() *ot.Fvar {
 	return p.fvar
 }
 
-// IsInstanced returns true if the plan will produce an instanced (static) font.
-func (p *Plan) IsInstanced() bool {
-	return p.input.HasPinnedAxes() && p.instancedAdvances != nil
-}
-
-// computeInstancedAdvances computes advance widths with HVAR deltas applied.
+// computeInstancedAdvances computes the advance widths at the new default
+// location (HVAR deltas applied) and the coordinates of a font set to the
+// instance.
 func (p *Plan) computeInstancedAdvances() {
 	if p.fvar == nil || p.hmtx == nil {
 		return
 	}
-
-	// Normalized coordinates of the pinned axes, rounded to 2.14 before
-	// and after avar.
-	// HarfBuzz equivalent: normalize_axes_location in
-	// hb-subset-plan-var.cc:470-668 (all axes pinned, avar version 1)
-	axisCount := p.fvar.AxisCount()
 	axes := p.fvar.AxisInfos()
-	normalizedCoordsI := make([]int, axisCount)
-	hasAvar := p.avar != nil && p.avar.HasData()
-	var normalizedDefaults []float32
-	if hasAvar {
-		normalizedDefaults = make([]float32, axisCount)
-	}
-	lastIdx := 0
-	for i, axis := range axes {
-		value, pinned := p.input.pinnedAxes[axis.Tag]
-		if !pinned {
-			continue // unpinned axes stay at the default
-		}
-		n := p.fvar.NormalizeAxisValue(i, value)
-		n = roundf32(n*16384) / 16384
-		if hasAvar {
-			normalizedDefaults[i] = n
-			lastIdx = i
-		} else {
-			normalizedCoordsI[i] = int(roundf32(n * 16384))
-		}
-	}
-	if hasAvar {
-		p.avar.MapCoords2_14(normalizedDefaults[:lastIdx+1])
-		for i, axis := range axes {
-			if _, pinned := p.input.pinnedAxes[axis.Tag]; pinned {
-				normalizedCoordsI[i] = int(roundf32(normalizedDefaults[i] * 16384))
-			}
-		}
-	}
 
 	// The coordinates of a font set to the instance's variations, which
 	// HarfBuzz uses for the extents and metrics of CFF2 glyphs; they are
 	// normalized in 16.16 and can differ from the plan's by one unit.
 	// HarfBuzz equivalent: _get_hb_font_with_variations in
-	// hb-subset-plan-var.cc:344-376, hb_ot_var_normalize_variations in
+	// hb-subset-plan-var.cc:384-415, hb_ot_var_normalize_variations in
 	// hb-ot-var.cc:273-297 (via hb_ot_var_normalize_coords)
-	design := make([]float32, axisCount)
+	design := make([]float32, len(axes))
 	for i, axis := range axes {
 		design[i] = axis.DefaultValue
-		if value, pinned := p.input.pinnedAxes[axis.Tag]; pinned {
-			design[i] = value
+		if r, ok := p.userAxesLocation[axis.Tag]; ok {
+			design[i] = r.Default
 		}
 	}
 	p.fontCoords = ot.NormalizeCoords(p.fvar, p.avar, design)
-
-	// Save normalized coordinates for gvar instancing
-	p.normalizedCoords = normalizedCoordsI
+	if p.hasAvar2 {
+		// Under avar2, instancing applies only to the self-contained
+		// pins, whose constant final coordinates normalized_coords holds;
+		// the user-space variations would run the full avar2 mapping and
+		// bake contributions that stay live in the instance.
+		// HarfBuzz equivalent: OT/glyf/glyf.hh:749-758,
+		// hb-subset-plan-var.cc:389-398 (hb_font_set_var_coords_normalized)
+		p.fontCoords = append([]int(nil), p.normalizedCoords...)
+	}
 
 	// Compute instanced advances for all glyphs in the subset
 	p.instancedAdvances = make(map[ot.GlyphID]uint16)
@@ -526,58 +525,12 @@ func (p *Plan) computeInstancedAdvances() {
 
 		// Apply HVAR delta if available
 		if p.hvar != nil && p.hvar.HasData() {
-			delta := p.hvar.GetAdvanceDelta(oldGID, normalizedCoordsI)
+			delta := p.hvar.GetAdvanceDelta(oldGID, p.normalizedCoords)
 			baseAdvance = uint16(int32(baseAdvance) + roundToInt(delta))
 		}
 
 		p.instancedAdvances[oldGID] = baseAdvance
 	}
-}
-
-// GetGlyphDeltas returns the gvar deltas for a glyph at the pinned coordinates.
-// numPoints is the number of outline points in the glyph.
-// This version doesn't support proper IUP interpolation.
-func (p *Plan) GetGlyphDeltas(gid ot.GlyphID, numPoints int) (xDeltas, yDeltas []int16) {
-	return p.GetGlyphDeltasWithCoords(gid, numPoints, nil)
-}
-
-// GetGlyphDeltasWithCoords returns the gvar deltas for a glyph at the pinned coordinates
-// with proper IUP interpolation using the original point coordinates.
-func (p *Plan) GetGlyphDeltasWithCoords(gid ot.GlyphID, numPoints int, origPoints []ot.SimpleGlyphPoint) (xDeltas, yDeltas []int16) {
-	if p.gvar == nil || !p.gvar.HasData() || p.normalizedCoords == nil {
-		return nil, nil
-	}
-
-	// Add 4 phantom points (standard for TrueType)
-	totalPoints := numPoints + 4
-
-	// Convert SimpleGlyphPoint to GlyphPoint for IUP
-	var origCoords []ot.GlyphPoint
-	if origPoints != nil {
-		origCoords = make([]ot.GlyphPoint, len(origPoints)+4) // +4 for phantom points
-		for i, p := range origPoints {
-			origCoords[i] = ot.GlyphPoint{X: p.X, Y: p.Y}
-		}
-		// Phantom points are at indices [numPoints:numPoints+4], initialize with zeros
-	}
-
-	deltas := p.gvar.GetGlyphDeltasWithCoords(gid, p.normalizedCoords, totalPoints, origCoords)
-	if deltas == nil {
-		return nil, nil
-	}
-
-	// Convert float64 deltas to int16 (rounding)
-	n := len(deltas.XDeltas)
-	if n > numPoints {
-		n = numPoints
-	}
-	xd := make([]int16, n)
-	yd := make([]int16, n)
-	for i := 0; i < n; i++ {
-		xd[i] = int16(math.Round(deltas.XDeltas[i]))
-		yd[i] = int16(math.Round(deltas.YDeltas[i]))
-	}
-	return xd, yd
 }
 
 // GetInstancedAdvance returns the instanced advance width for a glyph.
@@ -598,9 +551,11 @@ func (p *Plan) GetInstancedAdvance(oldGID ot.GlyphID) uint16 {
 // redefines as floor(v + .5) for float and double: towards +infinity at
 // .5, unlike C's roundf and round (away from zero), which HarfBuzz uses
 // as round().
+// The float variant adds .5 in double, so v + .5 is not rounded to
+// float first.
 // HarfBuzz equivalent: _hb_roundf in hb-algs.hh:343-350
 func roundf32(v float32) float32 {
-	return float32(math.Floor(float64(v + .5)))
+	return float32(math.Floor(float64(v) + .5))
 }
 
 func roundf64(v float64) float64 {

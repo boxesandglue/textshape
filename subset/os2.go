@@ -221,20 +221,20 @@ func os2Size(version uint16) int {
 
 // mapWdthToWidthClass maps a wdth axis value to usWidthClass.
 // HarfBuzz equivalent: hb-ot-os2-table.hh:249-291 (map_wdth_to_widthclass)
-func mapWdthToWidthClass(width float64) float64 {
+func mapWdthToWidthClass(width float32) float32 {
 	if width < 50 {
 		return 1
 	}
 	if width > 200 {
 		return 9
 	}
-	ratio := float32(width-50) / 12.5
+	ratio := (width - 50) / 12.5
 	a := int(math.Floor(float64(ratio)))
 	b := int(math.Ceil(float64(ratio)))
 	switch {
 	case b <= 6: // 50-125
 		if a == b {
-			return float64(a) + 1
+			return float32(a) + 1
 		}
 	case b == 7: // no mapping for 137.5
 		a, b = 6, 8
@@ -251,11 +251,11 @@ func mapWdthToWidthClass(width float64) float64 {
 	}
 	va := 50 + float32(a)*12.5
 	vb := 50 + float32(b)*12.5
-	ret := float32(a) + (float32(width)-va)/(vb-va)
+	ret := float32(a) + (width-va)/(vb-va)
 	if a <= 6 {
 		ret++
 	}
-	return float64(ret)
+	return ret
 }
 
 // subsetOS2 writes the OS/2 table: usWeightClass and usWidthClass follow
@@ -313,14 +313,14 @@ func (p *Plan) subsetOS2(builder *FontBuilder) {
 		}
 	}
 
-	// HarfBuzz equivalent: hb-ot-os2-table.hh:350-362 (user_axes_location
-	// of wght and wdth; only pinned axes are supported).
-	if v, ok := p.input.pinnedAxes[ot.MakeTag('w', 'g', 'h', 't')]; ok {
-		weightClass := math.Round(math.Min(math.Max(p.clampedAxisValue(ot.MakeTag('w', 'g', 'h', 't'), v), 1), 1000))
+	// The default of the wght and wdth ranges sets the classes.
+	// HarfBuzz equivalent: hb-ot-os2-table.hh:272-284
+	if r, ok := p.userAxesLocation[ot.MakeTag('w', 'g', 'h', 't')]; ok {
+		weightClass := roundf32(clampFloat32(r.Default, 1, 1000))
 		binary.BigEndian.PutUint16(out[4:], uint16(weightClass))
 	}
-	if v, ok := p.input.pinnedAxes[ot.MakeTag('w', 'd', 't', 'h')]; ok {
-		widthClass := math.Round(mapWdthToWidthClass(p.clampedAxisValue(ot.MakeTag('w', 'd', 't', 'h'), v)))
+	if r, ok := p.userAxesLocation[ot.MakeTag('w', 'd', 't', 'h')]; ok {
+		widthClass := roundf32(mapWdthToWidthClass(r.Default))
 		binary.BigEndian.PutUint16(out[6:], uint16(widthClass))
 	}
 
@@ -384,18 +384,6 @@ func (p *Plan) retainedUnicodes() []rune {
 		}
 	}
 	return cps
-}
-
-// clampedAxisValue clamps a pinned axis value to the axis range of fvar,
-// as hb_subset_input_pin_axis_location does.
-// HarfBuzz equivalent: hb-subset-input.cc:503-513 (pin_axis_location)
-func (p *Plan) clampedAxisValue(tag ot.Tag, v float32) float64 {
-	if p.fvar != nil {
-		if axis, ok := p.fvar.FindAxis(tag); ok {
-			v = clampFloat32(v, axis.MinValue, axis.MaxValue)
-		}
-	}
-	return float64(v)
 }
 
 func clampFloat32(v, lo, hi float32) float32 {

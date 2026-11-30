@@ -181,6 +181,39 @@ func (ip *indexMapSubsetPlan) remap(inputMap *ot.DeltaSetIndexMap, outerMap *inc
 	}
 }
 
+// remapAfterInstantiation maps the entries of the output map through the
+// variation index map of the instanced store and recomputes the bit
+// counts. ok is false when an entry has no new index.
+// HarfBuzz equivalent: hb-ot-var-hvar-table.hh:156-184
+// (index_map_subset_plan_t::remap_after_instantiation)
+func (ip *indexMapSubsetPlan) remapAfterInstantiation(varIdxMap map[uint32]uint32) bool {
+	ip.outerBitCount, ip.innerBitCount = 1, 1
+	for _, g := range ip.newToOld {
+		if int(g.newGID) >= ip.mapCount {
+			break
+		}
+		v := ip.outputMap[g.newGID]
+		newVarIdx, ok := varIdxMap[v]
+		if !ok {
+			return false
+		}
+		ip.outputMap[g.newGID] = newVarIdx
+		outer := newVarIdx >> 16
+		bc := 1
+		if outer != 0 {
+			bc = bitStorage(outer)
+		}
+		ip.outerBitCount = max(bc, ip.outerBitCount)
+		inner := newVarIdx & 0xFFFF
+		bc = 1
+		if inner != 0 {
+			bc = bitStorage(inner)
+		}
+		ip.innerBitCount = max(bc, ip.innerBitCount)
+	}
+	return true
+}
+
 func (ip *indexMapSubsetPlan) width() int { return (ip.outerBitCount + ip.innerBitCount + 7) / 8 }
 
 // isIdentity reports whether the map can be left out: it is empty, or it
@@ -206,19 +239,28 @@ func (ip *indexMapSubsetPlan) isIdentity() bool {
 // HarfBuzz equivalent: hb-ot-layout-common.hh:3741-3772
 // (DeltaSetIndexMapFormat01::serialize), :3839-3848 (DeltaSetIndexMap::serialize)
 func (ip *indexMapSubsetPlan) serialize() []byte {
-	width, innerBits := ip.width(), ip.innerBitCount
-	if len(ip.outputMap) > 0 && ((innerBits-1)&^0xF != 0 || (width-1)&^0x3 != 0) {
+	return serializeDeltaSetIndexMap(ip.outputMap, ip.width(), ip.innerBitCount)
+}
+
+// serializeDeltaSetIndexMap writes a DeltaSetIndexMap of the 16.16
+// variation indices in outputMap; nil when width or inner bit count are
+// out of range.
+// HarfBuzz equivalent: DeltaSetIndexMapFormat01::serialize in
+// hb-ot-layout-common.hh:4125-4157, DeltaSetIndexMap::serialize at
+// :4224-4234
+func serializeDeltaSetIndexMap(outputMap []uint32, width, innerBits int) []byte {
+	if len(outputMap) > 0 && ((innerBits-1)&^0xF != 0 || (width-1)&^0x3 != 0) {
 		return nil
 	}
 	var out []byte
-	if len(ip.outputMap) <= 0xFFFF {
+	if len(outputMap) <= 0xFFFF {
 		out = []byte{0, byte((width-1)<<4 | (innerBits - 1)), 0, 0}
-		binary.BigEndian.PutUint16(out[2:], uint16(len(ip.outputMap)))
+		binary.BigEndian.PutUint16(out[2:], uint16(len(outputMap)))
 	} else {
 		out = []byte{1, byte((width-1)<<4 | (innerBits - 1)), 0, 0, 0, 0}
-		binary.BigEndian.PutUint32(out[2:], uint32(len(ip.outputMap)))
+		binary.BigEndian.PutUint32(out[2:], uint32(len(outputMap)))
 	}
-	for _, v := range ip.outputMap {
+	for _, v := range outputMap {
 		entry := make([]byte, width)
 		if v != 0 {
 			u := (v>>16)<<innerBits | v&0xFFFF
@@ -233,12 +275,14 @@ func (ip *indexMapSubsetPlan) serialize() []byte {
 	return out
 }
 
-// subsetHVARVVAR subsets HVAR (vertical false) or VVAR (vertical true)
-// without instancing: the item variation store keeps the rows the
-// retained glyphs use, the index maps are remapped, and an advance map
-// that becomes the identity is left out. nil if the table is not usable.
+// subsetHVARVVAR subsets HVAR (vertical false) or VVAR (vertical true):
+// the item variation store keeps the rows the retained glyphs use, the
+// index maps are remapped, and an advance map that becomes the identity
+// is left out. A partial instance instances the store to the new axis
+// limits (full instances drop the table before). nil if the table is not
+// usable or the instanced store has no variations left.
 // HarfBuzz equivalent: hb-ot-var-hvar-table.hh:225-287 (hvarvvar_subset_plan_t::init),
-// :383-438 (HVARVVAR::_subset without the instancing and avar2 branches),
+// :376-442 (HVARVVAR::_subset without the avar2 branch),
 // :351-370, :483-494 (serialize_index_maps)
 func (p *Plan) subsetHVARVVAR(src []byte, vertical bool) []byte {
 	headerSize := 20
@@ -328,9 +372,32 @@ func (p *Plan) subsetHVARVVAR(src []byte, vertical bool) []byte {
 			rows[i] = append(rows[i], uint16(v))
 		}
 	}
-	varStore, ok := subsetItemVariationStore(store, rows)
-	if !ok {
-		return nil
+	var varStore []byte
+	if p.IsInstanced() {
+		// The rows keep their indices (use_no_variation_idx false); the
+		// store is optimized only with an advance map, which is then
+		// remapped to the new indices.
+		var iv itemVariations
+		if !iv.instantiate(store, p, maps[0] != nil, false, rows) {
+			return nil
+		}
+		var ok bool
+		if varStore, ok = iv.serializeItemVarStore(p.axisTags); !ok {
+			return nil
+		}
+		if maps[0] != nil {
+			for i := range plans {
+				if !plans[i].remapAfterInstantiation(iv.varIdxMap) {
+					return nil
+				}
+			}
+		}
+	} else {
+		var ok bool
+		// avar2 partial instancing: cull unreachable regions.
+		if varStore, ok = subsetItemVariationStore(store, rows, p.collectDeadRegions(store)); !ok {
+			return nil
+		}
 	}
 
 	// The serializer packs the objects to the end of the table, the last

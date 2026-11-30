@@ -2,6 +2,7 @@ package subset
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/boxesandglue/textshape/ot"
 )
@@ -83,7 +84,31 @@ func (p *Plan) subsetMtxHeader(builder *FontBuilder, tag ot.Tag, numLongMetrics 
 				{ot.MakeTag('v', 'c', 'o', 'f'), 22, true},
 			}
 		}
-		p.applyMvarDeltas(p.parseMvar(), out, fields)
+		mvar := p.parseMvar()
+		p.applyMvarDeltas(mvar, out, fields)
+
+		// hhea that repeats the typographic metrics of OS/2 gets them
+		// with their MVAR deltas at the instance.
+		// HarfBuzz equivalent: hb-ot-hmtx-table.hh:143-164
+		if horizontal {
+			if os2, err := p.source.TableData(ot.TagOS2); err == nil && len(os2) >= 74 &&
+				binary.BigEndian.Uint16(out[4:]) == binary.BigEndian.Uint16(os2[68:]) &&
+				binary.BigEndian.Uint16(out[6:]) == binary.BigEndian.Uint16(os2[70:]) &&
+				binary.BigEndian.Uint16(out[8:]) == binary.BigEndian.Uint16(os2[72:]) {
+				for _, f := range []struct {
+					tag     ot.Tag
+					hhea    int
+					os2Base int
+				}{
+					{ot.MakeTag('h', 'a', 's', 'c'), 4, 68}, // ascender = sTypoAscender
+					{ot.MakeTag('h', 'd', 's', 'c'), 6, 70}, // descender = sTypoDescender
+					{ot.MakeTag('h', 'l', 'g', 'p'), 8, 72}, // lineGap = sTypoLineGap
+				} {
+					v := roundf32(float32(int16(binary.BigEndian.Uint16(os2[f.os2Base:]))) + float32(mvar.GetVar(f.tag, p.normalizedCoords)))
+					binary.BigEndian.PutUint16(out[f.hhea:], uint16(int16(max(math.MinInt16, min(math.MaxInt16, v)))))
+				}
+			}
+		}
 
 		if m := p.instMetrics; m != nil {
 			mtxMap, bounds := m.hmtxMap, m.boundsWidth
@@ -194,11 +219,26 @@ func (p *Plan) subsetHead(builder *FontBuilder, hasGlyf, useShortLoca bool) erro
 	}
 	out := append([]byte(nil), data...)
 	if hasGlyf {
+		// HarfBuzz equivalent: _add_head_and_set_loca_version in
+		// OT/glyf/glyf-helpers.hh:55-82
 		var format uint16 = 1
 		if useShortLoca {
 			format = 0
 		}
 		binary.BigEndian.PutUint16(out[50:], format)
+		if m := p.instMetrics; m != nil {
+			binary.BigEndian.PutUint16(out[36:], uint16(int16(m.head.xMin)))
+			binary.BigEndian.PutUint16(out[38:], uint16(int16(m.head.yMin)))
+			binary.BigEndian.PutUint16(out[40:], uint16(int16(m.head.xMax)))
+			binary.BigEndian.PutUint16(out[42:], uint16(int16(m.head.yMax)))
+			flags := binary.BigEndian.Uint16(out[16:])
+			if m.head.allXMinIsLsb {
+				flags |= 1 << 1
+			} else {
+				flags &^= 1 << 1
+			}
+			binary.BigEndian.PutUint16(out[16:], flags)
+		}
 	} else if m := p.instMetrics; m != nil {
 		binary.BigEndian.PutUint16(out[36:], uint16(int16(m.head.xMin)))
 		binary.BigEndian.PutUint16(out[38:], uint16(int16(m.head.yMin)))
@@ -211,9 +251,9 @@ func (p *Plan) subsetHead(builder *FontBuilder, hasGlyf, useShortLoca bool) erro
 
 // subsetMaxp copies maxp with the new number of glyphs. With FlagNoHinting
 // the hinting fields of a version 1.0 table are reset.
-// HarfBuzz equivalent: hb-ot-maxp-table.hh:96-117 (maxp::subset),
-// hb-ot-maxp-table.hh:129-138 (drop_hint_fields); the instancing branch
-// (instancing_update_fields) is not ported.
+// An instanced glyf font gets the maxima of the instanced glyphs.
+// HarfBuzz equivalent: hb-ot-maxp-table.hh:98-139 (maxp::subset,
+// instancing_update_fields, drop_hint_fields)
 func (p *Plan) subsetMaxp(builder *FontBuilder) error {
 	data, err := p.source.TableData(ot.TagMaxp)
 	if err != nil || len(data) < 6 {
@@ -228,6 +268,18 @@ func (p *Plan) subsetMaxp(builder *FontBuilder) error {
 			// maxInstructionDefs, maxStackElements, maxSizeOfInstructions
 			binary.BigEndian.PutUint16(out[off:], 0)
 		}
+	}
+	if binary.BigEndian.Uint16(out) == 1 && len(out) >= 32 && p.IsInstanced() {
+		info := headMaxpInfo{}
+		if p.instMetrics != nil {
+			info = p.instMetrics.head
+		}
+		binary.BigEndian.PutUint16(out[6:], uint16(info.maxPoints))
+		binary.BigEndian.PutUint16(out[8:], uint16(info.maxContours))
+		binary.BigEndian.PutUint16(out[10:], uint16(info.maxCompositePoints))
+		binary.BigEndian.PutUint16(out[12:], uint16(info.maxCompositeContours))
+		binary.BigEndian.PutUint16(out[28:], uint16(info.maxComponentElements))
+		binary.BigEndian.PutUint16(out[30:], uint16(info.maxComponentDepth))
 	}
 	builder.AddTable(ot.TagMaxp, out)
 	return nil

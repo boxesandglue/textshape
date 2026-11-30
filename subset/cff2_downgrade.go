@@ -31,7 +31,7 @@ type csCommand struct {
 // HarfBuzz equivalent: OT::cff2::accelerator_subset_t::subset in
 // hb-subset-cff2.cc:1935-1936 (cff2_plan.pinned)
 func (p *Plan) downgradeCFF2() bool {
-	return p.input.Flags&FlagDowngradeCFF2 != 0 && p.cff2 != nil && p.IsInstanced()
+	return p.input.Flags&FlagDowngradeCFF2 != 0 && p.cff2 != nil && p.IsInstanced() && p.allAxesPinned
 }
 
 // cffWidthDeltaCost is the size in bytes of a width delta in a

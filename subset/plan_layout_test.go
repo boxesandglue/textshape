@@ -199,13 +199,13 @@ func TestPruneAndRemapFeatures(t *testing.T) {
 	lookups := map[int]int{0: 0, 1: 1} // lookup 2 (ccmp) did not survive
 	features := indexSet{0: true, 1: true, 2: true, 3: true, 4: true}
 
-	lt.pruneFeatures(lookups, features)
+	lt.pruneFeatures(lookups, &layoutVarState{}, features)
 	// ccmp loses its only lookup; pref is never dropped.
 	if got := features.sorted(); !reflect.DeepEqual(got, []int{0, 1, 3, 4}) {
 		t.Fatalf("pruned features: %v", got)
 	}
 
-	dup := lt.findDuplicateFeatures(lookups, features)
+	dup := lt.findDuplicateFeatures(lookups, features, &layoutVarState{}, false)
 	want := map[int]int{0: 0, 1: 1, 3: 0, 4: 4}
 	if !reflect.DeepEqual(dup, want) {
 		t.Fatalf("duplicates %v, want %v", dup, want)
@@ -222,7 +222,7 @@ func TestPruneAndRemapFeatures(t *testing.T) {
 		t.Errorf("features after prune_langsys: %v", got)
 	}
 
-	mapping, withDup := remapFeatureIndices(kept, dup)
+	mapping, withDup := remapFeatureIndices(kept, dup, nil)
 	if !reflect.DeepEqual(mapping, map[int]int{0: 0, 1: 1}) {
 		t.Errorf("mapping %v", mapping)
 	}

@@ -2,7 +2,6 @@ package subset
 
 import (
 	"encoding/binary"
-	"math"
 
 	"github.com/boxesandglue/textshape/ot"
 )
@@ -50,12 +49,13 @@ func (p *Plan) subsetPost() []byte {
 		})
 	}
 
-	if axis, ok := p.userAxesLocation()[ot.MakeTag('s', 'l', 'n', 't')]; ok {
+	// HarfBuzz equivalent: hb-ot-post-table.hh:116-121
+	if r, ok := p.userAxesLocation[ot.MakeTag('s', 'l', 'n', 't')]; ok {
 		// HBFixed::to_float / set_float in float32.
 		const mult = float32(1.0 / 65536)
-		italicAngle := float32(math.Max(-90.0, math.Min(axis, 90.0)))
+		italicAngle := max(-90, min(r.Default, 90))
 		if float32(int32(binary.BigEndian.Uint32(out[4:])))*mult != italicAngle {
-			v := int32(math.Round(float64(italicAngle / mult)))
+			v := int32(roundf32(italicAngle / mult))
 			binary.BigEndian.PutUint32(out[4:], uint32(v))
 		}
 	}

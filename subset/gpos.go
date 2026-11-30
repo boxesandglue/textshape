@@ -87,8 +87,8 @@ func (p *Plan) subsetSinglePos(sp *ot.SinglePos) *otObj {
 				it = append(it, glyphValue{glyph: p.glyphMap[g], vr: &vr})
 			}
 		}
-		if p.instancing() {
-			newFormat = effectiveValueFormat(valueFormat, &vr, false, false, p.layoutVariationIdxDeltaMap)
+		if p.IsInstanced() {
+			newFormat = effectiveValueFormat(valueFormat, &vr, false, false, p.instancingVarIdxMap())
 		} else if p.input.Flags&FlagNoHinting != 0 {
 			newFormat = effectiveValueFormat(valueFormat, &vr, p.stripHintsForValues(), true, nil)
 		}
@@ -102,11 +102,11 @@ func (p *Plan) subsetSinglePos(sp *ot.SinglePos) *otObj {
 				it = append(it, glyphValue{glyph: p.glyphMap[g], vr: &values[i]})
 			}
 		}
-		if p.instancing() || p.input.Flags&FlagNoHinting != 0 {
+		if p.IsInstanced() || p.input.Flags&FlagNoHinting != 0 {
 			newFormat = 0
 			for _, e := range it {
-				if p.instancing() {
-					newFormat |= effectiveValueFormat(valueFormat, e.vr, false, false, p.layoutVariationIdxDeltaMap)
+				if p.IsInstanced() {
+					newFormat |= effectiveValueFormat(valueFormat, e.vr, false, false, p.instancingVarIdxMap())
 				} else {
 					newFormat |= effectiveValueFormat(valueFormat, e.vr, p.stripHintsForValues(), true, nil)
 				}
@@ -174,7 +174,7 @@ func (p *Plan) pairPosFormat1EffectiveFormats(pp *ot.PairPos, stripHints, stripE
 			f1 |= effectiveValueFormat(vf1, &rec.Value1, stripHints, stripEmpty, varIdxMap)
 			f2 |= effectiveValueFormat(vf2, &rec.Value2, stripHints, stripEmpty, varIdxMap)
 		}
-		if f1 == vf1 && f2 == vf2 {
+		if varIdxMap == nil && f1 == vf1 && f2 == vf2 {
 			break
 		}
 	}
@@ -187,8 +187,8 @@ func (p *Plan) pairPosFormat1EffectiveFormats(pp *ot.PairPos, stripHints, stripE
 func (p *Plan) subsetPairPosFormat1(pp *ot.PairPos) *otObj {
 	vf1, vf2 := pp.ValueFormat1(), pp.ValueFormat2()
 	nf1, nf2 := vf1, vf2
-	if p.instancing() {
-		nf1, nf2 = p.pairPosFormat1EffectiveFormats(pp, false, false, p.layoutVariationIdxDeltaMap)
+	if p.IsInstanced() {
+		nf1, nf2 = p.pairPosFormat1EffectiveFormats(pp, false, false, p.instancingVarIdxMap())
 	} else if p.input.Flags&FlagNoHinting != 0 {
 		nf1, nf2 = p.pairPosFormat1EffectiveFormats(pp, p.stripHintsForValues(), true, nil)
 	}
@@ -276,9 +276,9 @@ func (p *Plan) subsetPairPosFormat2(pp *ot.PairPos) *otObj {
 
 	vf1, vf2 := pp.ValueFormat1(), pp.ValueFormat2()
 	nf1, nf2 := vf1, vf2
-	if p.instancing() || p.input.Flags&FlagNoHinting != 0 {
-		stripHints, stripEmpty, varIdxMap := false, false, p.layoutVariationIdxDeltaMap
-		if !p.instancing() {
+	if p.IsInstanced() || p.input.Flags&FlagNoHinting != 0 {
+		stripHints, stripEmpty, varIdxMap := false, false, p.instancingVarIdxMap()
+		if !p.IsInstanced() {
 			stripHints, stripEmpty, varIdxMap = p.stripHintsForValues(), true, nil
 		}
 		nf1, nf2 = 0, 0
@@ -288,7 +288,7 @@ func (p *Plan) subsetPairPosFormat2(pp *ot.PairPos) *otObj {
 				nf1 |= effectiveValueFormat(vf1, &r.Value1, stripHints, stripEmpty, varIdxMap)
 				nf2 |= effectiveValueFormat(vf2, &r.Value2, stripHints, stripEmpty, varIdxMap)
 			}
-			if nf1 == vf1 && nf2 == vf2 {
+			if varIdxMap == nil && nf1 == vf1 && nf2 == vf2 {
 				break
 			}
 		}

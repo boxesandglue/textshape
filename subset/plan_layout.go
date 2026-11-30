@@ -69,6 +69,7 @@ type layoutScript struct {
 
 // layoutFeature is a Feature table.
 type layoutFeature struct {
+	offset        int // absolute offset of the Feature table
 	featureParams uint16
 	lookups       []uint16
 }
@@ -105,7 +106,7 @@ type layoutTable struct {
 	features     []*layoutFeature
 	lookupCount  int
 	lookups      []layoutLookup
-	featureVars  *ot.FeatureVariations
+	fv           *layoutFeatureVariations
 	data         []byte
 	extensionTyp uint16 // 7 for GSUB, 9 for GPOS
 
@@ -192,7 +193,7 @@ func parseLayoutTable(tag ot.Tag, data []byte) *layoutTable {
 			for i := 0; i < int(n); i++ {
 				rec := base + 2 + i*6
 				foff := base + int(binary.BigEndian.Uint16(data[rec+4:]))
-				f := &layoutFeature{}
+				f := &layoutFeature{offset: foff}
 				params, ok1 := u16(foff)
 				ln, ok2 := u16(foff + 2)
 				if ok1 && ok2 && foff+4+int(ln)*2 <= len(data) {
@@ -207,6 +208,11 @@ func parseLayoutTable(tag ot.Tag, data []byte) *layoutTable {
 				t.features = append(t.features, f)
 			}
 		}
+	}
+
+	// FeatureVariations (version 1.1 and later)
+	if t.version >= 0x00010001 && len(data) >= 14 {
+		t.fv = parseFeatureVariations(data, int(binary.BigEndian.Uint32(data[10:])))
 	}
 
 	// LookupList
@@ -427,10 +433,12 @@ func (t *layoutTable) collectFeatures(scripts, features []ot.Tag) indexSet {
 }
 
 // collectLayoutIndices collects the features selected by the input's
-// feature and script filters and the lookups they reference.
-// HarfBuzz equivalent: hb-subset-plan-layout.cc:90-180 (_collect_layout_indices),
-// without the user_axes_location branch (instancing of FeatureVariations).
-func (p *Plan) collectLayoutIndices(t *layoutTable) (lookupIndices, featureIndices indexSet) {
+// feature and script filters and the lookups they reference; with axis
+// ranges the alternate features at the new default location replace the
+// default ones (vs).
+// HarfBuzz equivalent: hb-subset-plan-layout.cc:146-257 (_collect_layout_indices).
+// The lookup variations of FeatureVariations version 1.1 are not ported.
+func (p *Plan) collectLayoutIndices(t *layoutTable, vs *layoutVarState) (lookupIndices, featureIndices indexSet) {
 	lookupIndices = make(indexSet)
 	features, removedFeature := filterTagList(t.featureTags, p.input.ShouldKeepFeature)
 	retainAllFeatures := !removedFeature
@@ -446,63 +454,31 @@ func (p *Plan) collectLayoutIndices(t *layoutTable) (lookupIndices, featureIndic
 	}
 	featureIndices = t.collectFeatures(scriptArg, featureArg)
 
+	// collect feature substitutes with variations
+	if len(p.userAxesLocation) > 0 {
+		p.collectFeatureSubstitutesWithVariations(t, featureIndices, vs)
+	}
+
 	for _, fi := range featureIndices.sorted() {
-		for _, l := range t.feature(fi).lookups {
+		for _, l := range vs.featureOf(t, fi).lookups {
 			lookupIndices[int(l)] = true
 		}
 	}
 
+	for _, fi := range vs.catchAll.sorted() {
+		f := t.feature(fi)
+		for _, l := range f.lookups {
+			lookupIndices[int(l)] = true
+		}
+		vs.oldFeatures[fi] = f
+	}
+
 	// If all axes are pinned all feature variations are dropped, so there
 	// is no need to collect lookups from them.
-	if !p.allAxesPinned() {
-		t.featureVariationCollectLookups(featureIndices, lookupIndices)
+	if !p.allAxesPinned {
+		t.featureVariationCollectLookups(featureIndices, vs.recordCondIdxMap, lookupIndices)
 	}
 	return lookupIndices, featureIndices
-}
-
-// allAxesPinned is plan->all_axes_pinned: instancing was requested and
-// every fvar axis is pinned.
-// HarfBuzz equivalent: hb-subset-plan-var.cc:545
-func (p *Plan) allAxesPinned() bool {
-	return p.input.HasPinnedAxes() && p.input.IsFullyInstanced(p.source)
-}
-
-// featureVariationCollectLookups adds the lookups of the alternate feature
-// tables of the given features.
-// HarfBuzz equivalent: hb-ot-layout-common.hh:4799-4811 (FeatureVariations::collect_lookups)
-// with feature_record_cond_idx_map == nullptr, and :4597 (FeatureTableSubstitution::collect_lookups)
-func (t *layoutTable) featureVariationCollectLookups(featureIndices, lookupIndices indexSet) {
-	fv := t.featureVars
-	for i := 0; i < fv.RecordCount(); i++ {
-		for _, s := range fv.Substitutions(i) {
-			if !featureIndices[int(s.FeatureIndex)] {
-				continue
-			}
-			for _, l := range s.Lookups {
-				lookupIndices[int(l)] = true
-			}
-		}
-	}
-}
-
-// featureVariationClosureFeatures returns the features that have an
-// alternate feature table referencing one of the lookups.
-// HarfBuzz equivalent: hb-ot-layout-common.hh:4813 (FeatureVariations::closure_features)
-// with feature_record_cond_idx_map == nullptr, and :4607/4513
-func (t *layoutTable) featureVariationClosureFeatures(lookups map[int]int) indexSet {
-	out := make(indexSet)
-	fv := t.featureVars
-	for i := 0; i < fv.RecordCount(); i++ {
-		for _, s := range fv.Substitutions(i) {
-			for _, l := range s.Lookups {
-				if _, ok := lookups[int(l)]; ok {
-					out[int(s.FeatureIndex)] = true
-					break
-				}
-			}
-		}
-	}
-	return out
 }
 
 // closureLookups adds the lookups reachable from lookupIndexes and removes
@@ -530,10 +506,11 @@ func (t *layoutTable) closureLookups(glyphs map[ot.GlyphID]bool, lookupIndexes i
 	}
 }
 
-// pruneFeatures removes features none of whose lookups survived.
-// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:5716-5761 (GSUBGPOS::prune_features)
-func (t *layoutTable) pruneFeatures(lookups map[int]int, featureIndices indexSet) {
-	alternate := t.featureVariationClosureFeatures(lookups)
+// pruneFeatures removes features none of whose lookups (those of the
+// substitute, if any) survived and that have no surviving alternate.
+// HarfBuzz equivalent: hb-ot-layout-gsubgpos.hh:6947-6992 (GSUBGPOS::prune_features)
+func (t *layoutTable) pruneFeatures(lookups map[int]int, vs *layoutVarState, featureIndices indexSet) {
+	alternate := t.featureVariationClosureFeatures(lookups, vs.recordCondIdxMap)
 	for _, i := range featureIndices.sorted() {
 		tag := t.featureTag(i)
 		// Never drop 'pref', even if it is empty: HarfBuzz picks the Khmer
@@ -541,7 +518,7 @@ func (t *layoutTable) pruneFeatures(lookups map[int]int, featureIndices indexSet
 		if tag == ot.MakeTag('p', 'r', 'e', 'f') {
 			continue
 		}
-		f := t.feature(i)
+		f := vs.featureOf(t, i)
 		if f.featureParams != 0 && tag == ot.MakeTag('s', 'i', 'z', 'e') {
 			continue
 		}
@@ -551,13 +528,36 @@ func (t *layoutTable) pruneFeatures(lookups map[int]int, featureIndices indexSet
 	}
 }
 
+// featuresHaveEqualParams reports whether two features with the same tag
+// have the same FeatureParams of the formats HarfBuzz knows.
+// HarfBuzz equivalent: hb-subset-plan-layout.cc:260-284 (_features_have_equal_params)
+func (t *layoutTable) featuresHaveEqualParams(a, b *layoutFeature, tag ot.Tag) bool {
+	if (a.featureParams != 0) != (b.featureParams != 0) {
+		return false
+	}
+	if a.featureParams == 0 {
+		return true
+	}
+	pa, pb := t.featureParamsOf(a, tag), t.featureParamsOf(b, tag)
+	if pa == nil && pb == nil {
+		// Other tags: only the presence counts.
+		return true
+	}
+	return string(pa) == string(pb)
+}
+
 // findDuplicateFeatures maps each feature to an earlier feature with the
 // same tag and the same surviving lookups, or to itself.
 // HarfBuzz equivalent: hb-subset-plan-layout.cc:183-246 (_GSUBGPOS_find_duplicate_features)
-func (t *layoutTable) findDuplicateFeatures(lookups map[int]int, featureIndices indexSet) map[int]int {
+func (t *layoutTable) findDuplicateFeatures(lookups map[int]int, featureIndices indexSet, vs *layoutVarState, allAxesPinned bool) map[int]int {
 	dup := make(map[int]int)
 	if len(featureIndices) == 0 {
 		return dup
+	}
+	// Matching base lookups do not imply matching alternate behavior.
+	variableFeatures := make(indexSet)
+	if !allAxesPinned {
+		variableFeatures = t.featureVariationFeatureIndices()
 	}
 	unique := make(map[ot.Tag][]int) // tag -> feature indices, ascending
 	filtered := func(f *layoutFeature) []uint16 {
@@ -578,9 +578,17 @@ func (t *layoutTable) findDuplicateFeatures(lookups map[int]int, featureIndices 
 			continue
 		}
 		found := false
-		fl := filtered(t.feature(i))
+		f := vs.featureOf(t, i)
+		fl := filtered(f)
 		for _, other := range same {
-			ol := filtered(t.feature(other))
+			if variableFeatures[i] || variableFeatures[other] {
+				continue
+			}
+			otherF := vs.featureOf(t, other)
+			if !t.featuresHaveEqualParams(f, otherF, tag) {
+				continue
+			}
+			ol := filtered(otherF)
 			if len(fl) != len(ol) {
 				continue
 			}
@@ -729,14 +737,22 @@ func (t *layoutTable) pruneLangsys(duplicateFeatureMap map[int]int, keepScript f
 }
 
 // remapFeatureIndices numbers the surviving features; duplicates get the
-// number of the feature they duplicate.
-// HarfBuzz equivalent: hb-subset-plan-layout.cc:248-283 (remap_feature_indices),
-// without catch-all records (instancing of FeatureVariations).
-func remapFeatureIndices(featureIndices indexSet, duplicateFeatureMap map[int]int) (mapping, mappingWithDuplicates map[int]int) {
+// number of the feature they duplicate. Features a catch-all record
+// restores (oldFeatures) keep their own number.
+// HarfBuzz equivalent: hb-subset-plan-layout.cc:378-406 (remap_feature_indices)
+func remapFeatureIndices(featureIndices indexSet, duplicateFeatureMap map[int]int, oldFeatures map[int]*layoutFeature) (mapping, mappingWithDuplicates map[int]int) {
 	mapping = make(map[int]int)
 	mappingWithDuplicates = make(map[int]int)
 	i := 0
 	for _, fi := range featureIndices.sorted() {
+		// retain those features in case we need to insert a catch-all
+		// record to reinstate the old features
+		if _, ok := oldFeatures[fi]; ok {
+			mapping[fi] = i
+			mappingWithDuplicates[fi] = i
+			i++
+			continue
+		}
 		fIdx, ok := duplicateFeatureMap[fi]
 		if !ok {
 			fIdx = -1 // HB_MAP_VALUE_INVALID
@@ -764,6 +780,8 @@ type layoutPlan struct {
 	// langsys holds, per old script index, the old indices of the
 	// LangSys records to keep (the default LangSys is not listed).
 	langsys map[int]indexSet
+	// vars are the FeatureVariations members.
+	vars *layoutVarState
 }
 
 // closureGlyphsLookupsFeatures computes the lookups, features and
@@ -771,19 +789,37 @@ type layoutPlan struct {
 // through substitution to glyphs.
 // HarfBuzz equivalent: hb-subset-plan-layout.cc:285-335 (_closure_glyphs_lookups_features)
 func (p *Plan) closureGlyphsLookupsFeatures(t *layoutTable, glyphs map[ot.GlyphID]bool) *layoutPlan {
-	lookupIndices, featureIndices := p.collectLayoutIndices(t)
+	vs := &layoutVarState{
+		substitutes: make(map[int]*layoutFeature),
+		catchAll:    make(indexSet),
+		oldFeatures: make(map[int]*layoutFeature),
+	}
+	if len(p.userAxesLocation) > 0 {
+		vs.recordCondIdxMap = make(map[int]indexSet)
+	}
+	lookupIndices, featureIndices := p.collectLayoutIndices(t, vs)
 
 	if t.tag == ot.TagGSUB && p.input.Flags&FlagNoLayoutClosure == 0 {
 		p.lookupsSubstituteClosure(lookupIndices, glyphs)
 	}
 	t.closureLookups(glyphs, lookupIndices)
-	lp := &layoutPlan{lookups: remapIndexes(lookupIndices)}
+	lp := &layoutPlan{lookups: remapIndexes(lookupIndices), vars: vs}
 
-	t.pruneFeatures(lp.lookups, featureIndices)
-	duplicateFeatureMap := t.findDuplicateFeatures(lp.lookups, featureIndices)
+	t.pruneFeatures(lp.lookups, vs, featureIndices)
+	duplicateFeatureMap := t.findDuplicateFeatures(lp.lookups, featureIndices, vs, p.allAxesPinned)
 
 	lp.langsys, featureIndices = t.pruneLangsys(duplicateFeatureMap, p.input.ShouldKeepScript)
-	lp.features, lp.featuresWithDuplicates = remapFeatureIndices(featureIndices, duplicateFeatureMap)
+	lp.features, lp.featuresWithDuplicates = remapFeatureIndices(featureIndices, duplicateFeatureMap, vs.oldFeatures)
+
+	// Populate alternate parameter tags after deduplication. Before this
+	// point the map contains only catch-all features and also controls
+	// their retention.
+	// HarfBuzz equivalent: hb-subset-plan-layout.cc:450-460
+	if t.fv.recordCount() > 0 {
+		for fi := range lp.featuresWithDuplicates {
+			vs.oldFeatures[fi] = t.feature(fi)
+		}
+	}
 	return lp
 }
 

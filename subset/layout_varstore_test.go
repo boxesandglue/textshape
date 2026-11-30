@@ -24,8 +24,8 @@ func varStoreTestPlan(t *testing.T, pin bool) (*Plan, *ot.Font) {
 	in.AddString("AVW")
 	in.Flags |= FlagNoHinting
 	if pin {
-		in.PinAxisLocation(ot.MakeTag('w', 'g', 'h', 't'), 900)
-		in.PinAxisLocation(ot.MakeTag('C', 'N', 'T', 'R'), 0)
+		in.PinAxisLocation(font, ot.MakeTag('w', 'g', 'h', 't'), 900)
+		in.PinAxisLocation(font, ot.MakeTag('C', 'N', 'T', 'R'), 0)
 	}
 	plan, err := CreatePlan(font, in)
 	if err != nil {

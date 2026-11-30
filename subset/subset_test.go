@@ -2,6 +2,7 @@ package subset
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -669,16 +670,17 @@ func TestInstancingAppliesHVAR(t *testing.T) {
 			// Create instanced subset at this weight
 			input := NewInput()
 			input.AddString("Hello")
-			input.PinAxisLocation(ot.TagAxisWeight, weight)
+			input.PinAllAxesToDefault(font)
+			input.PinAxisLocation(font, ot.TagAxisWeight, weight)
 
 			plan, err := CreatePlan(font, input)
 			if err != nil {
 				t.Fatalf("Failed to create plan: %v", err)
 			}
 
-			// Verify it's marked as instanced
-			if !plan.IsInstanced() {
-				t.Fatal("Plan should be marked as instanced")
+			// Verify it's marked as a full instance
+			if !plan.IsInstanced() || !plan.IsFullyInstanced() {
+				t.Fatal("Plan should be marked as fully instanced")
 			}
 
 			result, err := plan.Execute()
@@ -734,37 +736,70 @@ func TestPinAxisMethods(t *testing.T) {
 		t.Fatalf("Failed to parse font: %v", err)
 	}
 
-	// Test PinAxisLocation
+	wght := ot.TagAxisWeight
+
+	// Test PinAxisLocation: clamped to the axis, one of several axes
+	// pinned is a partial instance.
 	t.Run("PinAxisLocation", func(t *testing.T) {
 		input := NewInput()
-		input.PinAxisLocation(ot.TagAxisWeight, 700)
-
-		if !input.HasPinnedAxes() {
-			t.Error("HasPinnedAxes should return true")
+		if !input.PinAxisLocation(font, wght, 700) {
+			t.Fatal("PinAxisLocation should return true")
+		}
+		if r, ok := input.AxisRange(wght); !ok || r != (AxisRange{700, 700, 700}) {
+			t.Errorf("AxisRange(wght) = %v, %v, expected 700:700:700", r, ok)
+		}
+		input.PinAxisLocation(font, wght, 5000)
+		if r, _ := input.AxisRange(wght); r != (AxisRange{900, 900, 900}) {
+			t.Errorf("AxisRange(wght) = %v, expected clamped to 900", r)
+		}
+		if input.PinAxisLocation(font, ot.MakeTag('X', 'X', 'X', 'X'), 1) {
+			t.Error("PinAxisLocation of a missing axis should return false")
 		}
 
-		pinnedAxes := input.PinnedAxes()
-		if pinnedAxes[ot.TagAxisWeight] != 700 {
-			t.Errorf("PinnedAxes[wght] = %v, expected 700", pinnedAxes[ot.TagAxisWeight])
+		plan, err := CreatePlan(font, input)
+		if err != nil {
+			t.Fatal(err)
 		}
-
-		if input.IsFullyInstanced(font) {
-			t.Error("Should not be fully instanced (only one axis pinned)")
+		if !plan.IsInstanced() || plan.IsFullyInstanced() {
+			t.Error("one pinned axis of several should be a partial instance")
+		}
+		// The partial instance stays variable along the other axes.
+		out, err := plan.Execute()
+		if err != nil {
+			t.Fatalf("Execute of a partial instance: %v", err)
+		}
+		res, err := ot.ParseFont(out, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fvarData, err := res.TableData(ot.TagFvar)
+		if err != nil {
+			t.Fatal("partial instance without fvar")
+		}
+		fvar, err := ot.ParseFvar(fvarData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range fvar.AxisInfos() {
+			if a.Tag == wght {
+				t.Error("the pinned axis wght is still in fvar")
+			}
+		}
+		if len(fvar.AxisInfos()) == 0 {
+			t.Error("partial instance without axes")
 		}
 	})
 
 	// Test PinAxisToDefault
 	t.Run("PinAxisToDefault", func(t *testing.T) {
 		input := NewInput()
-		ok := input.PinAxisToDefault(font, ot.TagAxisWeight)
+		ok := input.PinAxisToDefault(font, wght)
 		if !ok {
 			t.Fatal("PinAxisToDefault should return true")
 		}
-
-		pinnedAxes := input.PinnedAxes()
 		// Roboto-Variable default weight is 400
-		if pinnedAxes[ot.TagAxisWeight] != 400 {
-			t.Errorf("Default weight = %v, expected 400", pinnedAxes[ot.TagAxisWeight])
+		if r, _ := input.AxisRange(wght); r != (AxisRange{400, 400, 400}) {
+			t.Errorf("Default weight = %v, expected 400", r)
 		}
 	})
 
@@ -775,13 +810,44 @@ func TestPinAxisMethods(t *testing.T) {
 		if !ok {
 			t.Fatal("PinAllAxesToDefault should return true")
 		}
+		plan, err := CreatePlan(font, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !plan.IsInstanced() || !plan.IsFullyInstanced() {
+			t.Error("Should be fully instanced (all axes pinned)")
+		}
+	})
 
-		if !input.HasPinnedAxes() {
-			t.Error("HasPinnedAxes should return true")
+	// Test SetAxisRange: NaN keeps the axis value, values are clamped, a
+	// range equal to the axis is no instancing.
+	// HarfBuzz equivalent: test/api/test-subset-instancer.c and
+	// hb_subset_input_set_axis_range
+	t.Run("SetAxisRange", func(t *testing.T) {
+		nan := float32(math.NaN())
+		input := NewInput()
+		if input.SetAxisRange(font, wght, 600, 300, nan) {
+			t.Error("SetAxisRange with min > max should return false")
+		}
+		if !input.SetAxisRange(font, wght, 50, 500, nan) {
+			t.Fatal("SetAxisRange should return true")
+		}
+		if r, _ := input.AxisRange(wght); r != (AxisRange{100, 400, 500}) {
+			t.Errorf("AxisRange(wght) = %v, expected 100:400:500", r)
+		}
+		input.SetAxisRange(font, wght, 500, nan, nan)
+		if r, _ := input.AxisRange(wght); r != (AxisRange{500, 500, 900}) {
+			t.Errorf("AxisRange(wght) = %v, expected the default clamped to 500:500:900", r)
 		}
 
-		if !input.IsFullyInstanced(font) {
-			t.Error("Should be fully instanced (all axes pinned)")
+		input = NewInput()
+		input.SetAxisRange(font, wght, nan, nan, nan)
+		plan, err := CreatePlan(font, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.IsInstanced() {
+			t.Error("a range equal to the axis should not instance the font")
 		}
 	})
 }

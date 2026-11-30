@@ -376,21 +376,44 @@ const (
 	cff2OpVsindex = 22
 )
 
-// instanceCFF2PrivateDict writes a Private DICT of a fully instanced font:
-// Subrs is dropped (the CharStrings are desubroutinized), vsindex too, the
-// blends are replaced by the rounded values at the instance and every
-// operand is re-encoded. With dropHints the hinting operators go.
+// instanceCFF2PrivateDict re-encodes a Private DICT for an instance.
+// Subrs is dropped (the CharStrings are desubroutinized), vsindex too,
+// the blends are replaced by the rounded values at the instance and
+// every operand is re-encoded. With dropHints the hinting operators go.
+// For a partial instance (inst set) vsindex is remapped and the blends
+// are rewritten against the instanced store: the defaults take the
+// folded contribution, error-compensated across the operator, because
+// most blended values (BlueValues, StemSnap*, ...) are delta-encoded.
 // HarfBuzz equivalent: cff2_private_dict_op_serializer_t::serialize in
-// hb-subset-cff2.cc:1050-1081 (pinned, no instancer),
-// cff2_private_dict_blend_opset_t at :829-1038 and
-// cff2_private_blend_encoder_param_t at :775-827
-func instanceCFF2PrivateDict(ops []ot.DictOp, vs *ot.ItemVariationStore, coords []int, dropHints bool) ([]byte, error) {
+// hb-subset-cff2.cc:1159-1188, cff2_private_dict_blend_opset_t at
+// :939-1146 and cff2_private_blend_encoder_param_t at :879-937
+func instanceCFF2PrivateDict(ops []ot.DictOp, vs *ot.ItemVariationStore, coords []int, dropHints bool, inst *cff2InstancingPlan) ([]byte, error) {
 	var out []byte
 	// The blend state persists across the operators of the DICT.
 	ivs := 0
 	seenBlend := false
 	var scalars []float32
 	regionCount := 0
+	// fold state, reset after every written operator
+	var foldExact, foldEmitted float64
+
+	blendDeltas := func(blends []float64) float64 {
+		var d float64
+		if len(scalars) == len(blends) {
+			for j, s := range scalars {
+				d += float64(s) * blends[j]
+			}
+		}
+		return d
+	}
+	// HarfBuzz: cff2_private_dict_blend_opset_t::fold
+	fold := func(blends []float64) float64 {
+		f := blendDeltas(blends)
+		emit := math.Round(foldExact+f) - foldEmitted
+		foldExact += f
+		foldEmitted += emit
+		return emit
+	}
 
 	for _, opstr := range cff2PrivateOpStrs(ops) {
 		if dropHints && isCFFHintDictOp(opstr.Op) {
@@ -436,6 +459,13 @@ func instanceCFF2PrivateDict(ops []ot.DictOp, vs *ot.ItemVariationStore, coords 
 					ivs = int(stack[len(stack)-1])
 				}
 				seenVsindex = true
+				// Partial instances: written again with the remapped
+				// vsindex; 0 is the default.
+				if inst != nil {
+					if newIVS := inst.remapIVS(ivs); newIVS != 0 {
+						out = appendCFFOp(appendCFFIntCS(out, newIVS), cff2OpVsindex)
+					}
+				}
 				stack = stack[:0]
 				continue
 			case cff2OpBlend:
@@ -460,15 +490,17 @@ func instanceCFF2PrivateDict(ops []ot.DictOp, vs *ot.ItemVariationStore, coords 
 					return nil, errCFF2Flatten
 				}
 				start := len(stack) - total
+				if inst != nil && k > 0 {
+					var err error
+					if out, err = rewriteCFF2PrivateBlends(out, stack, start, n, k, inst.transform(ivs), fold); err != nil {
+						return nil, err
+					}
+					stack = stack[:0]
+					continue
+				}
 				for i := 0; i < n; i++ {
 					blends := stack[start+n+i*k : start+n+i*k+k]
-					var d float64
-					if len(scalars) == len(blends) {
-						for j, s := range scalars {
-							d += float64(s) * blends[j]
-						}
-					}
-					stack[start+i] = float64(int(math.Round(stack[start+i] + d)))
+					stack[start+i] = float64(clampToInt(math.Round(stack[start+i] + blendDeltas(blends))))
 				}
 				stack = stack[:len(stack)-k*n]
 				continue
@@ -482,9 +514,103 @@ func instanceCFF2PrivateDict(ops []ot.DictOp, vs *ot.ItemVariationStore, coords 
 			}
 			out = appendCFFOp(out, op)
 			stack = stack[:0]
+			foldExact, foldEmitted = 0, 0
 		}
 	}
 	return out, nil
+}
+
+// rewriteCFF2PrivateBlends writes the operands before a blend group and
+// the group rewritten against the instanced store; a VarData that died
+// (or that no retained CharString uses) becomes static values.
+// HarfBuzz equivalent: cff2_private_dict_blend_opset_t::rewrite_blends
+// in hb-subset-cff2.cc:964-1036
+func rewriteCFF2PrivateBlends(out []byte, stack []float64, start, n, k int, t *cff2VarDataTransform, fold func([]float64) float64) ([]byte, error) {
+	if t == nil || len(t.gains) != k {
+		return nil, errCFF2Flatten
+	}
+	for _, v := range stack[:start] {
+		out = appendDictNumber(out, v)
+	}
+	blends := func(j int) []float64 { return stack[start+n+j*k : start+n+j*k+k] }
+	kNew := 0
+	if t.alive {
+		kNew = len(t.matrix)
+	}
+	if kNew == 0 {
+		for j := 0; j < n; j++ {
+			out = appendDictNumber(out, stack[start+j]+fold(blends(j)))
+		}
+		return out, nil
+	}
+	for done := 0; done < n; {
+		avail := 0
+		if 512 > start+done {
+			avail = 512 - (start + done)
+		}
+		chunk := min(avail/(kNew+1), n-done)
+		if chunk <= 0 {
+			return nil, errCFF2Flatten
+		}
+		for j := done; j < done+chunk; j++ {
+			out = appendDictNumber(out, stack[start+j]+fold(blends(j)))
+		}
+		for j := done; j < done+chunk; j++ {
+			for r := 0; r < kNew; r++ {
+				out = appendDictNumber(out, float64(clampToInt(math.Round(t.transformDelta(r, blends(j))))))
+			}
+		}
+		out = appendCFFOp(appendCFFIntCS(out, chunk), cff2OpBlend)
+		done += chunk
+	}
+	return out, nil
+}
+
+// noteCFF2PrivateDictUse records the VarData the blends of a Private
+// DICT use (hint operators not counted with dropHints).
+// HarfBuzz equivalent: cff2_private_dict_usage_opset_t in
+// hb-subset-cff2.cc:391-412, the Private DICT loop of
+// cff2_subset_plan::create at :1269-1287
+func noteCFF2PrivateDictUse(ops []ot.DictOp, inst *cff2InstancingPlan, dropHints bool) error {
+	ivs := 0
+	for _, opstr := range cff2PrivateOpStrs(ops) {
+		if dropHints && isCFFHintDictOp(opstr.Op) {
+			continue
+		}
+		var stack []float64
+		seenVsindex := false
+		data := opstr.Data
+		for pos := 0; pos < len(data); {
+			if v, n, ok := parseDictNumber(data[pos:]); ok {
+				stack = append(stack, v)
+				pos += n
+				continue
+			}
+			op := int(data[pos])
+			pos++
+			if op == 12 {
+				if pos >= len(data) {
+					break
+				}
+				op = 12<<8 | int(data[pos])
+				pos++
+			}
+			switch op {
+			case cff2OpVsindex:
+				if !seenVsindex {
+					if len(stack) == 0 || stack[len(stack)-1] < 0 {
+						return errCFF2Flatten
+					}
+					ivs = int(stack[len(stack)-1])
+				}
+				seenVsindex = true
+			case cff2OpBlend:
+				inst.noteUse(ivs)
+			}
+			stack = stack[:0]
+		}
+	}
+	return nil
 }
 
 // cff2Flattener inlines the subroutines of a CFF2 CharString and resolves
@@ -503,15 +629,17 @@ type cff2Flattener struct {
 
 	out   []byte
 	stack []float64
-	// blended parallels stack: the value is the result of a blend
-	// (HarfBuzz: blend_arg_t::blending, deltas of a non-empty region
-	// list). Only the usage pass needs it.
-	blended []bool
+	// blend parallels stack: the blend a value results from, if any
+	// (HarfBuzz: blend_arg_t, blending () = deltas of a non-empty region
+	// list). Without coordinates (usage pass, partial instances) the
+	// deltas are kept.
+	blend []cff2BlendArg
 
 	// usage runs the usage pass: nothing is written, hasBlend and
-	// hasFlex1 are collected.
+	// hasFlex1 are collected, and for partial instances the VarData the
+	// blends use.
 	// HarfBuzz equivalent: cff2_cs_opset_usage_t and cff2_usage_param_t
-	// in hb-subset-cff2.cc:335-395
+	// in hb-subset-cff2.cc:336-395
 	usage              bool
 	hasBlend, hasFlex1 bool
 	// rounding is set while flattening a CharString that rounds its
@@ -519,12 +647,19 @@ type cff2Flattener struct {
 	// HarfBuzz equivalent: flatten_param_t::rounding and
 	// cff2_cs_interp_env_t::round_blends
 	rounding *cff2Rounding
+	// inst is the instancing plan of a partial instance: the blends are
+	// kept and rewritten against the instanced store.
+	// HarfBuzz equivalent: flatten_param_t::instancer,
+	// cff2_usage_param_t::instancing, env.preserve_blends
+	inst *cff2InstancingPlan
+	// emittedBlend: a blend operator was written (partial instances).
+	emittedBlend bool
 
 	hstemCount, vstemCount int
 	hintmaskSize           int
 	seenHintmask           bool
 
-	ivs                   int
+	ivs, origIVS          int
 	seenVsindex, seenBlnd bool
 	regionCount           int
 	scalars               []float32
@@ -535,31 +670,57 @@ type cff2Flattener struct {
 	commands []csCommand
 }
 
-// flatten returns the CharString of glyph gid with its subroutines
-// inlined, its blends and vsindex resolved. A usage pass decides first
-// whether the glyph rounds absolute coordinates: it does when one of its
-// flushed operators (hints not counted with dropHints) has a blended
-// operand and it has no flex1, whose implicit direction can vary.
-// HarfBuzz equivalent: cff2_subset_plan::create in hb-subset-cff2.cc:1238-1330
-// (round_charstrings = has_blend && !has_flex1, env.round_blends,
-// param.rounding)
-func (f *cff2Flattener) flatten(gid ot.GlyphID) ([]byte, error) {
+// cff2BlendArg is the blend of a value on the operand stack: its
+// deltas, the number of values of the blend and its index among them.
+// HarfBuzz equivalent: blend_arg_t in hb-cff2-interp-cs.hh:36-64
+type cff2BlendArg struct {
+	numValues, valueIndex int
+	deltas                []float64
+}
+
+func (b *cff2BlendArg) blending() bool { return len(b.deltas) > 0 }
+
+// usagePass runs the usage pass of glyph gid and reports whether the
+// glyph rounds absolute coordinates: it does when one of its flushed
+// operators (hints not counted with dropHints) has a blended operand and
+// it has no flex1, whose implicit direction can vary.
+// HarfBuzz equivalent: cff2_subset_plan::create in hb-subset-cff2.cc:1238-1268
+// (round_charstrings = has_blend && !has_flex1)
+func (f *cff2Flattener) usagePass(gid ot.GlyphID) (bool, error) {
 	f.usage, f.hasBlend, f.hasFlex1, f.rounding = true, false, false, nil
 	_, err := f.interpret(gid)
 	f.usage = false
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	if f.hasBlend && !f.hasFlex1 {
+	return f.hasBlend && !f.hasFlex1, nil
+}
+
+// flattenGlyph returns the CharString of glyph gid with its subroutines
+// inlined and its blends resolved (full instances) or rewritten (partial
+// instances), rounding absolute coordinates when round is set.
+// HarfBuzz equivalent: cff2_subset_plan::create in hb-subset-cff2.cc:1292-1330
+func (f *cff2Flattener) flattenGlyph(gid ot.GlyphID, round bool) ([]byte, error) {
+	f.rounding = nil
+	if round {
 		f.rounding = &cff2Rounding{}
 	}
 	return f.interpret(gid)
 }
 
+// flatten runs the usage pass and flattens glyph gid (full instances).
+func (f *cff2Flattener) flatten(gid ot.GlyphID) ([]byte, error) {
+	round, err := f.usagePass(gid)
+	if err != nil {
+		return nil, err
+	}
+	return f.flattenGlyph(gid, round)
+}
+
 // setStackLen truncates the operand stack to n values.
 func (f *cff2Flattener) setStackLen(n int) {
 	f.stack = f.stack[:n]
-	f.blended = f.blended[:n]
+	f.blend = f.blend[:n]
 }
 
 // interpret runs the CharString of glyph gid, for the usage pass or to
@@ -570,8 +731,9 @@ func (f *cff2Flattener) interpret(gid ot.GlyphID) ([]byte, error) {
 	f.out = nil
 	f.setStackLen(0)
 	f.hstemCount, f.vstemCount, f.hintmaskSize, f.seenHintmask = 0, 0, 0, false
-	f.ivs, f.seenVsindex, f.seenBlnd, f.regionCount, f.scalars = fd.IVS, false, false, 0, nil
+	f.ivs, f.origIVS, f.seenVsindex, f.seenBlnd, f.regionCount, f.scalars = fd.IVS, fd.IVS, false, false, 0, nil
 	f.commands = nil
+	f.emittedBlend = false
 
 	type frame struct {
 		str []byte
@@ -587,7 +749,7 @@ func (f *cff2Flattener) interpret(gid ot.GlyphID) ([]byte, error) {
 			return errCFF2Flatten
 		}
 		f.stack = append(f.stack, v)
-		f.blended = append(f.blended, false)
+		f.blend = append(f.blend, cff2BlendArg{})
 		return nil
 	}
 	callSubr := func(subrs [][]byte, bias int) error {
@@ -638,6 +800,9 @@ func (f *cff2Flattener) interpret(gid ot.GlyphID) ([]byte, error) {
 			callStack = callStack[:len(callStack)-1]
 		case op == csOpEndchar:
 			// A dummy operator in CFF2: the operands are dropped.
+			if f.inst != nil && !f.usage {
+				f.emitVsindexPrefix()
+			}
 			return f.out, nil
 		case op == csOpFixed:
 			if cur.pos+4 > len(cur.str) {
@@ -756,10 +921,11 @@ func (f *cff2Flattener) interpret(gid ot.GlyphID) ([]byte, error) {
 // flushArgsAndOp writes the operands and the operator, and with capture
 // records them as a command; with dropHints the hint operators are
 // dropped with their operands. A rounding CharString rounds the
-// operands first. In the usage pass it only notes blends and flex1.
+// operands first. In the usage pass it only notes blends and flex1, and
+// for partial instances the VarData of the blends.
 // HarfBuzz equivalent: cff2_cs_opset_flatten_t::flush_args_and_op,
-// flush_args, round_args and flush_op in hb-subset-cff2.cc:462-590,
-// cff2_cs_opset_usage_t::flush_args_and_op at :354-388
+// flush_args, round_args and flush_op in hb-subset-cff2.cc:459-589,
+// cff2_cs_opset_usage_t::flush_args_and_op at :354-389
 func (f *cff2Flattener) flushArgsAndOp(op int) error {
 	isHint := false
 	switch op {
@@ -769,9 +935,12 @@ func (f *cff2Flattener) flushArgsAndOp(op int) error {
 	if f.usage {
 		f.hasFlex1 = f.hasFlex1 || op == csOpFlex1
 		if !isHint || !f.dropHints {
-			for _, b := range f.blended {
-				if b {
+			for i := range f.blend {
+				if f.blend[i].blending() {
 					f.hasBlend = true
+					if f.inst != nil {
+						f.inst.noteUse(f.ivs)
+					}
 					break
 				}
 			}
@@ -783,34 +952,229 @@ func (f *cff2Flattener) flushArgsAndOp(op int) error {
 		f.setStackLen(0)
 		return nil
 	}
-	if f.rounding != nil && !f.rounding.round(op, f.stack) {
-		return errCFF2Flatten
+	if f.rounding != nil {
+		k, err := f.roundArgsPrepare()
+		if err != nil {
+			return err
+		}
+		if !f.rounding.round(op, f.stack, f.blend, k) {
+			return errCFF2Flatten
+		}
 	}
 	if f.capture {
 		f.commands = append(f.commands, csCommand{op: op, args: append([]float64(nil), f.stack...)})
 	}
-	for _, v := range f.stack {
-		f.out = appendCSNumber(f.out, v)
+	if err := f.flushArgs(); err != nil {
+		return err
 	}
 	f.setStackLen(0)
 	f.out = appendCFFOp(f.out, op)
 	return nil
 }
 
+// roundArgsPrepare maps the blended operands of a partial instance onto
+// the instanced regions before rounding: the default takes the folded
+// contribution, the deltas become the k new ones (unrounded). It returns
+// k, 0 for full instances.
+// HarfBuzz equivalent: cff2_cs_opset_flatten_t::round_args in
+// hb-subset-cff2.cc:562-589 (without the budget)
+func (f *cff2Flattener) roundArgsPrepare() (int, error) {
+	if f.inst == nil {
+		return 0, nil
+	}
+	t := f.inst.transform(f.ivs)
+	k := 0
+	if t != nil && t.alive {
+		k = len(t.matrix)
+	}
+	for i := range f.stack {
+		b := &f.blend[i]
+		if !b.blending() {
+			continue
+		}
+		if t == nil || len(b.deltas) != len(t.gains) {
+			return 0, errCFF2Flatten
+		}
+		f.stack[i] += f.inst.foldDeltas(f.ivs, b.deltas)
+		deltas := b.deltas
+		b.deltas = make([]float64, k)
+		for r := 0; r < k; r++ {
+			b.deltas[r] = t.transformDelta(r, deltas)
+		}
+	}
+	return k, nil
+}
+
+// flushArgs writes the operands. Rounded operands that still vary are
+// written as blends of consecutive operands with the same number of
+// deltas; without rounding the blends of a partial instance are
+// rewritten group by group.
+// HarfBuzz equivalent: cff2_cs_opset_flatten_t::flush_args and
+// encode_rounded_args in hb-subset-cff2.cc:534-623
+func (f *cff2Flattener) flushArgs() error {
+	count := len(f.stack)
+	if f.rounding != nil {
+		for i := 0; i < count; {
+			if !f.blend[i].blending() {
+				f.out = appendCSNumber(f.out, f.stack[i])
+				i++
+				continue
+			}
+			k := len(f.blend[i].deltas)
+			n := 1
+			for i+n < count && len(f.blend[i+n].deltas) == k {
+				n++
+			}
+			// Previously emitted operands remain on the stack during
+			// each blend.
+			chunk := min(n, (512-i)/(k+1))
+			if chunk <= 0 {
+				return errCFF2Flatten
+			}
+			for j := 0; j < chunk; j++ {
+				f.out = appendCSNumber(f.out, f.stack[i+j])
+			}
+			for j := 0; j < chunk; j++ {
+				for _, d := range f.blend[i+j].deltas {
+					f.out = appendCSNumber(f.out, d)
+				}
+			}
+			f.out = appendCFFIntCS(f.out, chunk)
+			f.out = appendCFFOp(f.out, csOpBlend)
+			f.emittedBlend = true
+			i += chunk
+		}
+		return nil
+	}
+	for i := 0; i < count; {
+		b := &f.blend[i]
+		if b.blending() {
+			if b.numValues <= 0 || count < b.numValues {
+				return errCFF2Flatten
+			}
+			if f.inst == nil {
+				// Only the desubroutinizing subsetter without
+				// instancing keeps blends here (flatten_blends), and
+				// textshape has none.
+				return errCFF2Flatten
+			}
+			if err := f.rewriteBlends(i); err != nil {
+				return err
+			}
+			i += b.numValues
+			continue
+		}
+		f.out = appendCSNumber(f.out, f.stack[i])
+		i++
+	}
+	return nil
+}
+
+// rewriteBlends writes the blend group starting at operand i against the
+// instanced store: each default takes the rounded folded contribution,
+// the deltas are mapped onto the new regions and rounded. A group whose
+// VarData died becomes static values. The output is chunked to stay
+// within the operand stack limit.
+// HarfBuzz equivalent: cff2_cs_opset_flatten_t::rewrite_blends in
+// hb-subset-cff2.cc:653-737 (without the budget)
+func (f *cff2Flattener) rewriteBlends(i int) error {
+	t := f.inst.transform(f.ivs)
+	if t == nil {
+		return errCFF2Flatten
+	}
+	n := f.blend[i].numValues
+	for j := 0; j < n; j++ {
+		if i+j >= len(f.stack) {
+			return errCFF2Flatten
+		}
+		b := &f.blend[i+j]
+		if !(b.blending() && b.numValues == n && b.valueIndex == j &&
+			len(b.deltas) == f.regionCount && len(b.deltas) == len(t.gains)) {
+			return errCFF2Flatten
+		}
+	}
+	value := func(j int) float64 {
+		return f.stack[j] + math.Round(f.inst.foldDeltas(f.ivs, f.blend[j].deltas))
+	}
+	kNew := 0
+	if t.alive {
+		kNew = len(t.matrix)
+	}
+	if kNew == 0 {
+		// Every region of this VarData died; the blends become static.
+		for j := 0; j < n; j++ {
+			f.out = appendCSNumber(f.out, value(i+j))
+		}
+		return nil
+	}
+	for done := 0; done < n; {
+		avail := 0
+		if 512 > i+done {
+			avail = 512 - (i + done)
+		}
+		chunk := min(avail/(kNew+1), n-done)
+		if chunk <= 0 {
+			return errCFF2Flatten
+		}
+		for j := done; j < done+chunk; j++ {
+			f.out = appendCSNumber(f.out, value(i+j))
+		}
+		for j := done; j < done+chunk; j++ {
+			for r := 0; r < kNew; r++ {
+				f.out = appendCSNumber(f.out, float64(clampToInt(math.Round(t.transformDelta(r, f.blend[i+j].deltas)))))
+			}
+		}
+		f.out = appendCFFIntCS(f.out, chunk)
+		f.out = appendCFFOp(f.out, csOpBlend)
+		done += chunk
+	}
+	f.emittedBlend = true
+	return nil
+}
+
+// clampToInt is hb_clamp_to<int>.
+func clampToInt(v float64) int {
+	if v >= math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v <= math.MinInt32 {
+		return math.MinInt32
+	}
+	return int(v)
+}
+
+// emitVsindexPrefix prepends a vsindex operator when the CharString's
+// remapped VarData differs from that of its Font DICT's Private DICT.
+// HarfBuzz equivalent: cff2_cs_opset_flatten_t::emit_vsindex_prefix in
+// hb-subset-cff2.cc:739-764
+func (f *cff2Flattener) emitVsindexPrefix() {
+	if !f.emittedBlend {
+		return
+	}
+	newIVS := f.inst.remapIVS(f.ivs)
+	if newIVS == f.inst.remapIVS(f.origIVS) {
+		return
+	}
+	prefix := appendCFFOp(appendCFFIntCS(nil, newIVS), csOpVsindex)
+	f.out = append(prefix, f.out...)
+}
+
 // processBlend replaces the n default values and their n*k deltas by the
 // n values at the instance, rounded unless the CharString rounds its
-// absolute coordinates. In the usage pass the values are marked as
-// blended when the region list is not empty.
+// absolute coordinates. Without coordinates (the usage pass and partial
+// instances) the values keep their deltas; a blend result used as an
+// operand of a later blend accumulates the deltas.
 // HarfBuzz equivalent: cff2_cs_opset_t::process_blend and
 // process_arg_blend (blend_arg_t) in hb-cff2-interp-cs.hh:272-345,
 // cff2_cs_interp_env_t::process_blend and blend_deltas
 func (f *cff2Flattener) processBlend() error {
+	resolve := !f.usage && f.inst == nil
 	if !f.seenBlnd {
 		vs := f.c.VarStore
 		f.regionCount = 0
 		if vs != nil {
 			f.regionCount = vs.RegionIndexCount(f.ivs)
-			if len(f.coords) > 0 {
+			if resolve && len(f.coords) > 0 {
 				f.scalars = vs.RegionScalars(f.ivs, f.coords, f.regionCount)
 			}
 		}
@@ -828,38 +1192,96 @@ func (f *cff2Flattener) processBlend() error {
 	}
 	start := len(f.stack) - total
 	for i := 0; i < n; i++ {
-		blends := f.stack[start+n+i*k : start+n+i*k+k]
-		var d float64
-		if f.c.VarStore != nil && len(f.coords) > 0 && len(f.scalars) == len(blends) {
-			for j, s := range f.scalars {
-				d += float64(s) * blends[j]
+		lo := start + n + i*k
+		blends := f.stack[lo : lo+k]
+		if resolve {
+			var d float64
+			if f.c.VarStore != nil && len(f.coords) > 0 && len(f.scalars) == len(blends) {
+				for j, s := range f.scalars {
+					d += float64(s) * blends[j]
+				}
 			}
-		}
-		if f.usage {
-			f.blended[start+i] = k > 0
+			v := f.stack[start+i] + d
+			if f.rounding == nil {
+				v = math.Round(v)
+			}
+			f.stack[start+i] = v
+			f.blend[start+i] = cff2BlendArg{}
 			continue
 		}
-		v := f.stack[start+i] + d
-		if f.rounding == nil {
-			v = math.Round(v)
+		// Without coordinates the flat delta vector cannot represent a
+		// product of region scalars (partial instances).
+		if f.inst != nil {
+			for j := lo; j < lo+k; j++ {
+				if f.blend[j].blending() {
+					return errCFF2Flatten
+				}
+			}
 		}
-		f.stack[start+i] = v
+		b := &f.blend[start+i]
+		inner := b.deltas
+		*b = cff2BlendArg{numValues: n, valueIndex: i, deltas: append([]float64(nil), blends...)}
+		if len(inner) > 0 {
+			if len(inner) != len(b.deltas) {
+				return errCFF2Flatten
+			}
+			for j := range inner {
+				b.deltas[j] += inner[j]
+			}
+		}
 	}
 	f.setStackLen(len(f.stack) - k*n)
 	return nil
 }
 
-// instanceCFF2 creates the CFF2 table of a fully instanced font, with
-// FlagDowngradeCFF2 a CID-keyed CFF table instead.
+// instanceCFF2 creates the CFF2 table of an instanced font: a full
+// instance (with FlagDowngradeCFF2 a CID-keyed CFF table instead) or a
+// partial one, whose blends are rewritten against the instanced
+// ItemVariationStore (inst set).
 // HarfBuzz equivalent: cff2_subset_plan::create and
-// OT::cff2::accelerator_subset_t::serialize in hb-subset-cff2.cc:1091-1312
-// and :1790-1926 (pinned: desubroutinize, flatten with coords, no
-// variation store), OT::cff2::accelerator_subset_t::subset at :1928-1966
-func (p *Plan) instanceCFF2(oldGID func(int) ot.GlyphID, fdmap []int, fdSelect []byte) ([]byte, error) {
+// OT::cff2::accelerator_subset_t::serialize in hb-subset-cff2.cc:1199-1351
+// and :1911-2048 (instancing requested: desubroutinize, usage pass,
+// flatten), OT::cff2::accelerator_subset_t::subset at :2050-2095
+func (p *Plan) instanceCFF2(oldGID func(int) ot.GlyphID, fdmap []int, fdSelect []byte, inst *cff2InstancingPlan) ([]byte, error) {
 	c := p.cff2
 	dropHints := p.input.Flags&FlagNoHinting != 0
-	downgrade := p.downgradeCFF2()
-	f := &cff2Flattener{c: c, coords: p.normalizedCoords, dropHints: dropHints, capture: downgrade}
+	downgrade := inst == nil && p.downgradeCFF2()
+	coords := p.normalizedCoords
+	if inst != nil {
+		coords = nil
+	}
+	f := &cff2Flattener{c: c, coords: coords, dropHints: dropHints, capture: downgrade, inst: inst}
+
+	// Usage pass: which glyphs round absolute coordinates, and for
+	// partial instances the VarData their blends and the Private DICTs
+	// of their Font DICTs use.
+	round := make([]bool, p.numOutputGlyphs)
+	usedFDs := make(map[int]bool)
+	for newGID := 0; newGID < p.numOutputGlyphs; newGID++ {
+		old := oldGID(newGID)
+		if !p.glyphSet[old] || int(old) >= len(c.CharStrings) {
+			continue
+		}
+		fd := c.FDIndex(old)
+		if fd >= len(c.FDArray) {
+			return nil, fmt.Errorf("CFF2: glyph %d has Font DICT %d of %d", old, fd, len(c.FDArray))
+		}
+		usedFDs[fd] = true
+		r, err := f.usagePass(old)
+		if err != nil {
+			return nil, fmt.Errorf("glyph %d: %w", old, err)
+		}
+		round[newGID] = r
+	}
+	if inst != nil {
+		for fd := range usedFDs {
+			if err := noteCFF2PrivateDictUse(c.FDArray[fd].PrivateOps, inst, dropHints); err != nil {
+				return nil, fmt.Errorf("Private DICT %d: %w", fd, err)
+			}
+		}
+		inst.finalize()
+	}
+
 	charStrings := make([][]byte, p.numOutputGlyphs)
 	var commands [][]csCommand
 	if downgrade {
@@ -871,10 +1293,7 @@ func (p *Plan) instanceCFF2(oldGID func(int) ot.GlyphID, fdmap []int, fdSelect [
 			charStrings[newGID] = []byte{}
 			continue
 		}
-		if fd := c.FDIndex(old); fd >= len(c.FDArray) {
-			return nil, fmt.Errorf("CFF2: glyph %d has Font DICT %d of %d", old, fd, len(c.FDArray))
-		}
-		cs, err := f.flatten(old)
+		cs, err := f.flattenGlyph(old, round[newGID])
 		if err != nil {
 			return nil, fmt.Errorf("glyph %d: %w", old, err)
 		}
@@ -885,8 +1304,8 @@ func (p *Plan) instanceCFF2(oldGID func(int) ot.GlyphID, fdmap []int, fdSelect [
 		// Without FlagNotdefOutline the .notdef outline is dropped,
 		// together with the commands captured for the downgrade.
 		// HarfBuzz equivalent: cff2_cs_opset_flatten_t::drop_glyph_outline
-		// in hb-subset-cff2.cc:450-456, called from cff2_subset_plan::create
-		// at :1308-1309 (HarfBuzz 8f643f1bd)
+		// in hb-subset-cff2.cc:451-457, called from cff2_subset_plan::create
+		// at :1328-1329 (HarfBuzz 8f643f1bd)
 		if newGID == 0 && p.input.Flags&FlagNotdefOutline == 0 {
 			charStrings[0] = []byte{}
 			if downgrade {
@@ -897,7 +1316,7 @@ func (p *Plan) instanceCFF2(oldGID func(int) ot.GlyphID, fdmap []int, fdSelect [
 
 	privateDicts := make([][]byte, len(fdmap))
 	for i, old := range fdmap {
-		d, err := instanceCFF2PrivateDict(c.FDArray[old].PrivateOps, c.VarStore, p.normalizedCoords, dropHints)
+		d, err := instanceCFF2PrivateDict(c.FDArray[old].PrivateOps, c.VarStore, p.normalizedCoords, dropHints, inst)
 		if err != nil {
 			return nil, fmt.Errorf("Private DICT %d: %w", old, err)
 		}
@@ -906,5 +1325,14 @@ func (p *Plan) instanceCFF2(oldGID func(int) ot.GlyphID, fdmap []int, fdSelect [
 	if downgrade {
 		return p.serializeCFF2ToCFF1(fdmap, fdSelect, charStrings, commands, privateDicts), nil
 	}
-	return serializeCFF2(c, fdmap, fdSelect, charStrings, nil, make([][][]byte, len(fdmap)), privateDicts, false), nil
+	// The instanced store; without surviving variations the vstore
+	// operator goes with it.
+	var varStore []byte
+	if inst != nil && inst.hasVariations() {
+		var err error
+		if varStore, err = inst.serializeVarStore(p.axisTags); err != nil {
+			return nil, err
+		}
+	}
+	return serializeCFF2(c, fdmap, fdSelect, charStrings, nil, make([][][]byte, len(fdmap)), privateDicts, varStore), nil
 }
