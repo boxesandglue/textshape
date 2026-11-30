@@ -27,6 +27,7 @@ var TagCvar = MakeTag('c', 'v', 'a', 'r')
 type Hvar struct {
 	varStore *ItemVariationStore
 	advMap   *DeltaSetIndexMap
+	vorgMap  *DeltaSetIndexMap // VVAR only
 	data     []byte
 }
 
@@ -69,6 +70,37 @@ func ParseHvar(data []byte) (*Hvar, error) {
 	}
 
 	return h, nil
+}
+
+// ParseVvar parses a VVAR table: the HVAR fields plus the mapping of the
+// vertical origin deltas.
+// HarfBuzz equivalent: OT::VVAR in hb-ot-var-hvar-table.hh:466-517
+func ParseVvar(data []byte) (*Hvar, error) {
+	h, err := ParseHvar(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) >= 24 {
+		if off := binary.BigEndian.Uint32(data[20:]); off != 0 && int(off) < len(data) {
+			dm, err := parseDeltaSetIndexMap(data[off:])
+			if err != nil {
+				return nil, err
+			}
+			h.vorgMap = dm
+		}
+	}
+	return h, nil
+}
+
+// GetVOrgDelta returns the delta of the vertical origin of a glyph (VORG
+// value) at the given normalized coordinates, 0 without a mapping.
+// HarfBuzz equivalent: VVAR::get_vorg_delta_unscaled in
+// hb-ot-var-hvar-table.hh:499-509
+func (h *Hvar) GetVOrgDelta(glyph GlyphID, normalizedCoords []int) float64 {
+	if h == nil || h.varStore == nil || h.vorgMap == nil {
+		return 0
+	}
+	return h.varStore.GetDelta(h.vorgMap.Map(uint32(glyph)), normalizedCoords)
 }
 
 // HasData returns true if the HVAR table has valid data.
@@ -172,6 +204,44 @@ func (vs *ItemVariationStore) GetDelta(varIdx uint32, coords []int) float64 {
 	}
 
 	return vs.getVarDataDelta(dataSet.data, int(inner), coords)
+}
+
+// RegionIndexCount returns the number of regions VarData major refers
+// to, 0 when there is no such VarData.
+// HarfBuzz equivalent: ItemVariationStore::get_region_index_count in
+// hb-ot-layout-common.hh:3587-3593 (VarData::get_region_index_count)
+func (vs *ItemVariationStore) RegionIndexCount(major int) int {
+	if vs == nil || major < 0 || major >= len(vs.dataSets) {
+		return 0
+	}
+	varData := vs.dataSets[major].data
+	if len(varData) < 6 {
+		return 0
+	}
+	return int(binary.BigEndian.Uint16(varData[4:]))
+}
+
+// RegionScalars returns the scalars of the first n regions VarData major
+// refers to at the normalized coordinates coords, 0 for the ones past
+// its region count. HarfBuzz computes them in float, and so does this.
+// HarfBuzz equivalent: ItemVariationStore::get_region_scalars in
+// hb-ot-layout-common.hh:3595-3608 and VarData::get_region_scalars at
+// :2975-2985
+func (vs *ItemVariationStore) RegionScalars(major int, coords []int, n int) []float32 {
+	scalars := make([]float32, n)
+	count := min(n, vs.RegionIndexCount(major))
+	if count == 0 || vs.regions == nil {
+		return scalars
+	}
+	varData := vs.dataSets[major].data
+	if len(varData) < 6+count*2 {
+		return scalars
+	}
+	for i := 0; i < count; i++ {
+		region := int(binary.BigEndian.Uint16(varData[6+i*2:]))
+		scalars[i] = vs.regions.evaluateFloat32(region, coords)
+	}
+	return scalars
 }
 
 // getVarDataDelta extracts delta from a VarData subtable.
@@ -321,6 +391,58 @@ func (rl *VarRegionList) Evaluate(regionIndex int, coords []int) float64 {
 	}
 
 	return scalar
+}
+
+// evaluateFloat32 computes the scalar of a region in float, as the
+// CFF2 blend does.
+// HarfBuzz equivalent: VarRegionList::evaluate and evaluate_impl in
+// hb-ot-layout-common.hh:2645-2684
+func (rl *VarRegionList) evaluateFloat32(regionIndex int, coords []int) float32 {
+	if rl == nil || regionIndex >= rl.regionCount {
+		return 0
+	}
+	regionOffset := 4 + regionIndex*rl.axisCount*6
+	v := float32(1)
+	for i := 0; i < rl.axisCount; i++ {
+		axisOffset := regionOffset + i*6
+		start := int(int16(binary.BigEndian.Uint16(rl.data[axisOffset:])))
+		peak := int(int16(binary.BigEndian.Uint16(rl.data[axisOffset+2:])))
+		end := int(int16(binary.BigEndian.Uint16(rl.data[axisOffset+4:])))
+		coord := 0
+		if i < len(coords) {
+			coord = coords[i]
+		}
+		factor := evaluateRegionAxisFloat32(start, peak, end, coord)
+		if factor == 0 {
+			return 0
+		}
+		v *= factor
+	}
+	return v
+}
+
+// evaluateRegionAxisFloat32 evaluates one axis of a region in float.
+// HarfBuzz equivalent: VarRegionAxis::evaluate in hb-ot-layout-common.hh:2470-2493
+func evaluateRegionAxisFloat32(start, peak, end, coord int) float32 {
+	if peak == 0 || coord == peak {
+		return 1
+	}
+	if coord == 0 {
+		return 0
+	}
+	if start > peak || peak > end {
+		return 1
+	}
+	if start < 0 && end > 0 {
+		return 1
+	}
+	if coord <= start || end <= coord {
+		return 0
+	}
+	if coord < peak {
+		return float32(coord-start) / float32(peak-start)
+	}
+	return float32(end-coord) / float32(end-peak)
 }
 
 // evaluateRegionAxis evaluates the contribution of a single axis to the region scalar.

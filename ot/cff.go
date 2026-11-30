@@ -417,33 +417,40 @@ func (c *CFF) LocalSubrsFor(gid GlyphID) [][]byte {
 // parseINDEX parses a CFF INDEX structure.
 // Returns the data items and bytes consumed.
 func parseINDEX(data []byte) ([][]byte, int, error) {
-	if len(data) < 2 {
+	return parseIndexN(data, 2)
+}
+
+// parseIndexN parses an INDEX whose count field has countSize bytes: 2 in
+// CFF, 4 in CFF2.
+// HarfBuzz equivalent: CFFIndex<COUNT> in hb-ot-cff-common.hh:73-180
+func parseIndexN(data []byte, countSize int) ([][]byte, int, error) {
+	if len(data) < countSize {
 		return nil, 0, errors.New("INDEX: data too short")
 	}
 
-	count := int(binary.BigEndian.Uint16(data[0:2]))
+	count := readOffset(data, countSize)
 	if count == 0 {
-		return nil, 2, nil
+		return nil, countSize, nil
 	}
 
-	if len(data) < 3 {
+	if len(data) < countSize+1 {
 		return nil, 0, errors.New("INDEX: data too short for offSize")
 	}
-	offSize := int(data[2])
+	offSize := int(data[countSize])
 	if offSize < 1 || offSize > 4 {
 		return nil, 0, fmt.Errorf("INDEX: invalid offSize %d", offSize)
 	}
 
-	// Calculate header size: 2 (count) + 1 (offSize) + (count+1)*offSize
-	headerSize := 3 + (count+1)*offSize
-	if len(data) < headerSize {
+	// Header: count, offSize and (count+1) offsets
+	if count >= (len(data)-countSize-1)/offSize {
 		return nil, 0, errors.New("INDEX: data too short for offsets")
 	}
+	headerSize := countSize + 1 + (count+1)*offSize
 
 	// Read offsets
 	offsets := make([]int, count+1)
 	for i := 0; i <= count; i++ {
-		off := 3 + i*offSize
+		off := countSize + 1 + i*offSize
 		offsets[i] = readOffset(data[off:], offSize)
 	}
 

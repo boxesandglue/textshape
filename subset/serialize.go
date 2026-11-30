@@ -74,7 +74,15 @@ func (b *FontBuilder) Build() ([]byte, error) {
 	out := make([]byte, totalSize)
 
 	// Write offset table
-	binary.BigEndian.PutUint32(out[0:], 0x00010000) // sfntVersion for TrueType
+	// sfntVersion: 'OTTO' for PostScript outlines, 1.0 for TrueType.
+	// HarfBuzz equivalent: hb-face-builder.cc:112-114
+	sfntVersion := uint32(0x00010000)
+	_, hasCFF := b.tables[ot.TagCFF]
+	_, hasCFF2 := b.tables[ot.TagCFF2]
+	if hasCFF || hasCFF2 {
+		sfntVersion = 0x4F54544F // 'OTTO'
+	}
+	binary.BigEndian.PutUint32(out[0:], sfntVersion)
 	binary.BigEndian.PutUint16(out[4:], uint16(numTables))
 	binary.BigEndian.PutUint16(out[6:], searchRange)
 	binary.BigEndian.PutUint16(out[8:], entrySelector)

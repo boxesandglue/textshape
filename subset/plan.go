@@ -54,14 +54,16 @@ type Plan struct {
 	hasGDEFVarStore            bool
 
 	// Parsed tables (cached for subsetting)
-	cmap   *ot.Cmap
-	gdef   *ot.GDEF
-	gsub   *ot.GSUB
-	gpos   *ot.GPOS
-	hmtx   *ot.Hmtx
-	glyf   *ot.Glyf
-	cff    *ot.CFF
-	cffErr error // why the source CFF table could not be parsed
+	cmap    *ot.Cmap
+	gdef    *ot.GDEF
+	gsub    *ot.GSUB
+	gpos    *ot.GPOS
+	hmtx    *ot.Hmtx
+	glyf    *ot.Glyf
+	cff     *ot.CFF
+	cffErr  error // why the source CFF table could not be parsed
+	cff2    *ot.CFF2
+	cff2Err error // why the source CFF2 table could not be parsed
 
 	// Variation tables (for instancing)
 	fvar *ot.Fvar
@@ -74,6 +76,12 @@ type Plan struct {
 
 	// Normalized coordinates for instancing (F2DOT14 format)
 	normalizedCoords []int
+	// fontCoords are the normalized coordinates of a font set to the
+	// instance (hb_font_set_variations), F2DOT14.
+	fontCoords []int
+	// instMetrics are the metrics of the instanced glyphs, nil when they
+	// were not computed (no instancing, or glyf, which is not ported).
+	instMetrics *instanceMetrics
 
 	// numOutputGlyphs is the number of glyphs in the output font.
 	numOutputGlyphs int
@@ -129,6 +137,11 @@ func CreatePlan(font *ot.Font, input *Input) (*Plan, error) {
 	// HarfBuzz runs _nameid_closure inside _populate_gids_to_retain; it
 	// needs all_axes_pinned, known here after computeInstancedAdvances.
 	p.nameIDClosure()
+
+	// HarfBuzz equivalent: hb-subset-plan.cc:748-750
+	if p.IsInstanced() {
+		p.updateInstanceMetricsFromCFF2()
+	}
 
 	return p, nil
 }
@@ -195,6 +208,10 @@ func (p *Plan) parseTables() error {
 	if p.source.HasTable(ot.TagCFF) {
 		data, _ := p.source.TableData(ot.TagCFF)
 		p.cff, p.cffErr = ot.ParseCFF(data)
+	}
+	if p.source.HasTable(ot.TagCFF2) {
+		data, _ := p.source.TableData(ot.TagCFF2)
+		p.cff2, p.cff2Err = ot.ParseCFF2(data, p.source.NumGlyphs())
 	}
 
 	// Parse variation tables (for instancing)
@@ -438,25 +455,59 @@ func (p *Plan) computeInstancedAdvances() {
 		return
 	}
 
-	// Build normalized coordinates from pinned axes
+	// Normalized coordinates of the pinned axes, rounded to 2.14 before
+	// and after avar.
+	// HarfBuzz equivalent: normalize_axes_location in
+	// hb-subset-plan-var.cc:470-668 (all axes pinned, avar version 1)
 	axisCount := p.fvar.AxisCount()
-	normalizedCoords := make([]float32, axisCount)
 	axes := p.fvar.AxisInfos()
+	normalizedCoordsI := make([]int, axisCount)
+	hasAvar := p.avar != nil && p.avar.HasData()
+	var normalizedDefaults []float32
+	if hasAvar {
+		normalizedDefaults = make([]float32, axisCount)
+	}
+	lastIdx := 0
+	for i, axis := range axes {
+		value, pinned := p.input.pinnedAxes[axis.Tag]
+		if !pinned {
+			continue // unpinned axes stay at the default
+		}
+		n := p.fvar.NormalizeAxisValue(i, value)
+		n = roundf32(n*16384) / 16384
+		if hasAvar {
+			normalizedDefaults[i] = n
+			lastIdx = i
+		} else {
+			normalizedCoordsI[i] = int(roundf32(n * 16384))
+		}
+	}
+	if hasAvar {
+		p.avar.MapCoords2_14(normalizedDefaults[:lastIdx+1])
+		for i, axis := range axes {
+			if _, pinned := p.input.pinnedAxes[axis.Tag]; pinned {
+				normalizedCoordsI[i] = int(roundf32(normalizedDefaults[i] * 16384))
+			}
+		}
+	}
 
+	// The coordinates of a font set to the instance's variations, which
+	// HarfBuzz uses for the extents and metrics of CFF2 glyphs; they are
+	// normalized in 16.16 and can differ from the plan's by one unit.
+	// HarfBuzz equivalent: _get_hb_font_with_variations in
+	// hb-subset-plan-var.cc:344-376, hb_ot_var_normalize_variations in
+	// hb-ot-var.cc:273-297
+	p.fontCoords = make([]int, axisCount)
 	for i, axis := range axes {
 		if value, pinned := p.input.pinnedAxes[axis.Tag]; pinned {
-			normalizedCoords[i] = p.fvar.NormalizeAxisValue(i, value)
+			p.fontCoords[i] = int(roundf32(p.fvar.NormalizeAxisValue(i, value) * 65536))
 		}
-		// Unpinned axes stay at 0 (default)
 	}
-
-	// Convert to F2DOT14 format and apply avar mapping
-	normalizedCoordsI := make([]int, axisCount)
-	for i, v := range normalizedCoords {
-		normalizedCoordsI[i] = floatToF2DOT14(v)
+	if hasAvar {
+		p.avar.MapCoords16_16(p.fontCoords)
 	}
-	if p.avar != nil && p.avar.HasData() {
-		normalizedCoordsI = p.avar.MapCoords(normalizedCoordsI)
+	for i := range p.fontCoords {
+		p.fontCoords[i] = (p.fontCoords[i] + 2) >> 2
 	}
 
 	// Save normalized coordinates for gvar instancing
@@ -538,12 +589,17 @@ func (p *Plan) GetInstancedAdvance(oldGID ot.GlyphID) uint16 {
 	return 0
 }
 
-// floatToF2DOT14 converts a float32 in range [-1, 1] to F2DOT14 format.
-func floatToF2DOT14(v float32) int {
-	if v >= 0 {
-		return int(v*16384 + 0.5)
-	}
-	return int(v*16384 - 0.5)
+// roundf32 and roundf64 round like HarfBuzz' roundf, which hb-algs.hh
+// redefines as floor(v + .5) for float and double: towards +infinity at
+// .5, unlike C's roundf and round (away from zero), which HarfBuzz uses
+// as round().
+// HarfBuzz equivalent: _hb_roundf in hb-algs.hh:343-350
+func roundf32(v float32) float32 {
+	return float32(math.Floor(float64(v + .5)))
+}
+
+func roundf64(v float64) float64 {
+	return math.Floor(v + .5)
 }
 
 // roundToInt rounds a float32 to the nearest int32.

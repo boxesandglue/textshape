@@ -11,9 +11,8 @@ import (
 // with FlagGlyphNames keeps the version and, for version 2.0, subsets the
 // glyph names. It returns nil when the source table does not sanitize.
 //
-// Not ported: the MVAR deltas for underlinePosition and
-// underlineThickness when instancing (textshape has no MVAR support; OS/2
-// and hhea do not get them either).
+// An instance gets the MVAR deltas of underlinePosition and
+// underlineThickness.
 //
 // HarfBuzz equivalent: hb-ot-post-table.hh:82-129 (post::serialize,
 // post::subset) and :297-305 (post::sanitize)
@@ -41,6 +40,14 @@ func (p *Plan) subsetPost() []byte {
 		// Only the major version is set: 2.5 would become 3.5, but it
 		// never gets here.
 		binary.BigEndian.PutUint16(out[0:], 3)
+	}
+
+	// HarfBuzz equivalent: hb-ot-post-table.hh:105-114
+	if p.IsInstanced() {
+		p.applyMvarDeltas(p.parseMvar(), out, []mvarField{
+			{ot.MakeTag('u', 'n', 'd', 's'), 10, true}, // underlineThickness
+			{ot.MakeTag('u', 'n', 'd', 'o'), 8, true},  // underlinePosition
+		})
 	}
 
 	if axis, ok := p.userAxesLocation()[ot.MakeTag('s', 'l', 'n', 't')]; ok {

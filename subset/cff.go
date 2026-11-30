@@ -144,7 +144,7 @@ func collectSubrClosure(charStrings [][]byte, globalSubrs, localSubrs [][]byte) 
 	for _, cs := range charStrings {
 		hintCount := 0
 		stack := make([]int, 0, 48)
-		collectSubrsFromCharString(cs, globalSubrs, localSubrs, globalBias, localBias, globalClosure, localClosure, &hintCount, &stack, 0, nil, subrRef{})
+		collectSubrsFromCharString(cs, globalSubrs, localSubrs, globalBias, localBias, globalClosure, localClosure, &hintCount, &stack, 0, nil, subrRef{}, nil)
 	}
 
 	return globalClosure, localClosure
@@ -190,7 +190,7 @@ const maxSubrCallDepth = 64
 // Use the depth parameter to bound against malformed circular subroutines.
 func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 	globalBias, localBias int, globalClosure, localClosure map[int]bool,
-	hintCount *int, stack *[]int, depth int, hints *subrHintCounts, cur subrRef) {
+	hintCount *int, stack *[]int, depth int, hints *subrHintCounts, cur subrRef, vars *csVarState) {
 
 	if depth > maxSubrCallDepth {
 		return
@@ -273,7 +273,7 @@ func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 						localClosure[subrNum] = true
 						collectSubrsFromCharString(localSubrs[subrNum], globalSubrs, localSubrs,
 							globalBias, localBias, globalClosure, localClosure, hintCount, stack, depth+1,
-							hints, subrRef{local: true, num: subrNum})
+							hints, subrRef{local: true, num: subrNum}, vars)
 					}
 				}
 			case 29: // callgsubr (global)
@@ -286,13 +286,19 @@ func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 						globalClosure[subrNum] = true
 						collectSubrsFromCharString(globalSubrs[subrNum], globalSubrs, localSubrs,
 							globalBias, localBias, globalClosure, localClosure, hintCount, stack, depth+1,
-							hints, subrRef{global: true, num: subrNum})
+							hints, subrRef{global: true, num: subrNum}, vars)
 					}
 				}
 			case 11: // return
 				return
 			case 14: // endchar
 				return
+			case 15, 16: // CFF2 vsindex, blend
+				if vars != nil {
+					vars.processOp(op, stack)
+				} else {
+					*stack = (*stack)[:0]
+				}
 			default:
 				// Clear stack for drawing/other operators
 				*stack = (*stack)[:0]
@@ -303,15 +309,16 @@ func collectSubrsFromCharString(data []byte, globalSubrs, localSubrs [][]byte,
 
 // computeTotalHintCount computes the total number of stem hints in a charstring,
 // recursively following subroutine calls with a shared stack (as CFF requires).
-func computeTotalHintCount(data []byte, globalSubrs, localSubrs [][]byte, globalBias, localBias int) int {
+// vars is the variation state of a CFF2 CharString, nil for CFF1.
+func computeTotalHintCount(data []byte, globalSubrs, localSubrs [][]byte, globalBias, localBias int, vars *csVarState) int {
 	stack := make([]int, 0, 48)
 	hintCount := 0
-	computeHintsRecursive(data, globalSubrs, localSubrs, globalBias, localBias, &stack, &hintCount)
+	computeHintsRecursive(data, globalSubrs, localSubrs, globalBias, localBias, &stack, &hintCount, vars)
 	return hintCount
 }
 
 func computeHintsRecursive(data []byte, globalSubrs, localSubrs [][]byte,
-	globalBias, localBias int, stack *[]int, hintCount *int) {
+	globalBias, localBias int, stack *[]int, hintCount *int, vars *csVarState) {
 	pos := 0
 	for pos < len(data) {
 		b := data[pos]
@@ -365,7 +372,7 @@ func computeHintsRecursive(data []byte, globalSubrs, localSubrs [][]byte,
 					subrNum := (*stack)[len(*stack)-1] + localBias
 					*stack = (*stack)[:len(*stack)-1]
 					if subrNum >= 0 && subrNum < len(localSubrs) {
-						computeHintsRecursive(localSubrs[subrNum], globalSubrs, localSubrs, globalBias, localBias, stack, hintCount)
+						computeHintsRecursive(localSubrs[subrNum], globalSubrs, localSubrs, globalBias, localBias, stack, hintCount, vars)
 					}
 				}
 			case 29: // callgsubr
@@ -373,13 +380,19 @@ func computeHintsRecursive(data []byte, globalSubrs, localSubrs [][]byte,
 					subrNum := (*stack)[len(*stack)-1] + globalBias
 					*stack = (*stack)[:len(*stack)-1]
 					if subrNum >= 0 && subrNum < len(globalSubrs) {
-						computeHintsRecursive(globalSubrs[subrNum], globalSubrs, localSubrs, globalBias, localBias, stack, hintCount)
+						computeHintsRecursive(globalSubrs[subrNum], globalSubrs, localSubrs, globalBias, localBias, stack, hintCount, vars)
 					}
 				}
 			case 11: // return
 				return
 			case 14: // endchar
 				return
+			case 15, 16: // CFF2 vsindex, blend
+				if vars != nil {
+					vars.processOp(op, stack)
+				} else {
+					*stack = (*stack)[:0]
+				}
 			default:
 				*stack = (*stack)[:0]
 			}
@@ -651,7 +664,7 @@ func (p *Plan) subsetCFF() ([]byte, error) {
 		stack := make([]int, 0, 48)
 		collectSubrsFromCharString(cs, cff.GlobalSubrs, subrs, globalBias, calcSubrBias(len(subrs)),
 			globalClosure, localClosures[fd], &hintCount, &stack, 0,
-			&subrHintCounts{global: globalHints, local: localHints[fd]}, subrRef{})
+			&subrHintCounts{global: globalHints, local: localHints[fd]}, subrRef{}, nil)
 	}
 
 	// 5. Create subroutine remaps (like HarfBuzz's subr_remaps_t)
@@ -672,7 +685,7 @@ func (p *Plan) subsetCFF() ([]byte, error) {
 		}
 		subrs := localSubrs(fd)
 		localBias := calcSubrBias(len(subrs))
-		hc := computeTotalHintCount(usedCharStrings[i], cff.GlobalSubrs, subrs, globalBias, localBias)
+		hc := computeTotalHintCount(usedCharStrings[i], cff.GlobalSubrs, subrs, globalBias, localBias, nil)
 		usedCharStrings[i] = remapCharStringSubrs(usedCharStrings[i], globalRemap, localRemaps[fd], globalBias, localBias, hc)
 	}
 	pl.charStrings = usedCharStrings
@@ -681,11 +694,11 @@ func (p *Plan) subsetCFF() ([]byte, error) {
 	// HarfBuzz' encode_globalsubrs, a local call inside a global subr is
 	// remapped with the local subrs of Font DICT 0.
 	pl.globalSubrs = extractUsedSubrs(cff.GlobalSubrs, globalClosure, globalHints, globalRemap, localRemaps[0],
-		cff.GlobalSubrs, localSubrs(0), globalBias, calcSubrBias(len(localSubrs(0))))
+		cff.GlobalSubrs, localSubrs(0), globalBias, calcSubrBias(len(localSubrs(0))), nil)
 	for i, old := range fdmap {
 		subrs := localSubrs(old)
 		pl.fds[i].localSubrs = extractUsedSubrs(subrs, localClosures[old], localHints[old], globalRemap, localRemaps[old],
-			cff.GlobalSubrs, subrs, globalBias, calcSubrBias(len(subrs)))
+			cff.GlobalSubrs, subrs, globalBias, calcSubrBias(len(subrs)), nil)
 	}
 
 	// 8. Serialize
@@ -693,8 +706,12 @@ func (p *Plan) subsetCFF() ([]byte, error) {
 }
 
 // extractUsedSubrs extracts and remaps subroutines that are in the closure.
+// newVars returns a fresh CFF2 variation state for a subroutine without a
+// recorded hint count, nil for CFF1. A subroutine that cannot be
+// re-encoded (an old number beyond the INDEX) becomes return, or empty
+// for CFF2, which has no return operator.
 func extractUsedSubrs(subrs [][]byte, closure map[int]bool, hints map[int]int, globalRemap, localRemap *subrRemap,
-	globalSubrs, localSubrs [][]byte, oldGlobalBias, oldLocalBias int) [][]byte {
+	globalSubrs, localSubrs [][]byte, oldGlobalBias, oldLocalBias int, newVars func() *csVarState) [][]byte {
 	if len(closure) == 0 {
 		return nil
 	}
@@ -714,11 +731,17 @@ func extractUsedSubrs(subrs [][]byte, closure map[int]bool, hints map[int]int, g
 			// hintmask; a subroutine without one does not need it.
 			hc, ok := hints[oldNum]
 			if !ok {
-				hc = computeTotalHintCount(subrs[oldNum], globalSubrs, localSubrs, oldGlobalBias, oldLocalBias)
+				var vars *csVarState
+				if newVars != nil {
+					vars = newVars()
+				}
+				hc = computeTotalHintCount(subrs[oldNum], globalSubrs, localSubrs, oldGlobalBias, oldLocalBias, vars)
 			}
 			result[newNum] = remapCharStringSubrs(subrs[oldNum], globalRemap, localRemap, oldGlobalBias, oldLocalBias, hc)
-		} else {
+		} else if newVars == nil {
 			result[newNum] = []byte{11} // return
+		} else {
+			result[newNum] = []byte{}
 		}
 	}
 	return result
@@ -822,12 +845,16 @@ func buildCharsetFormat2(ranges []charsetRange) []byte {
 }
 
 // buildINDEX creates a CFF INDEX structure.
-func buildINDEX(data [][]byte) []byte {
+func buildINDEX(data [][]byte) []byte { return buildINDEXCount(data, 2) }
+
+// buildINDEXCount creates an INDEX whose count has countSize bytes: 2 for
+// CFF, 4 for CFF2. An empty INDEX is just the count.
+// HarfBuzz equivalent: CFFIndex<COUNT>::serialize in hb-open-type.hh:1255
+func buildINDEXCount(data [][]byte, countSize int) []byte {
 	count := len(data)
 
 	if count == 0 {
-		// Empty INDEX: just count = 0
-		return []byte{0, 0}
+		return make([]byte, countSize)
 	}
 
 	// Calculate total data size
@@ -849,26 +876,30 @@ func buildINDEX(data [][]byte) []byte {
 	}
 
 	// Build INDEX
-	// count(2) + offSize(1) + offsets((count+1)*offSize) + data
-	indexSize := 2 + 1 + (count+1)*offSize + totalSize
+	// count + offSize(1) + offsets((count+1)*offSize) + data
+	indexSize := countSize + 1 + (count+1)*offSize + totalSize
 	buf := make([]byte, indexSize)
 
 	// Count
-	binary.BigEndian.PutUint16(buf[0:], uint16(count))
+	if countSize == 4 {
+		binary.BigEndian.PutUint32(buf[0:], uint32(count))
+	} else {
+		binary.BigEndian.PutUint16(buf[0:], uint16(count))
+	}
 	// OffSize
-	buf[2] = byte(offSize)
+	buf[countSize] = byte(offSize)
 
 	// Offsets (1-based)
 	offset := 1
 	for i := 0; i <= count; i++ {
-		writeOffset(buf[3+i*offSize:], offset, offSize)
+		writeOffset(buf[countSize+1+i*offSize:], offset, offSize)
 		if i < count {
 			offset += len(data[i])
 		}
 	}
 
 	// Data
-	dataStart := 3 + (count+1)*offSize
+	dataStart := countSize + 1 + (count+1)*offSize
 	pos := dataStart
 	for _, d := range data {
 		copy(buf[pos:], d)

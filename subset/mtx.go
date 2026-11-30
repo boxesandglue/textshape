@@ -55,9 +55,12 @@ func (p *Plan) subsetMtx(metric mtxMetric) (data []byte, numLongMetrics int) {
 }
 
 // subsetMtxHeader copies hhea or vhea with the new number of long
-// metrics.
-// HarfBuzz equivalent: hb-ot-hmtx-table.hh:74-89 (subset_update_header);
-// the instancing branch (MVAR deltas, recomputed extents) is not ported.
+// metrics. An instance gets the MVAR deltas of the caret fields and, when
+// the instanced metrics are known, the maximum advance, the minimum side
+// bearings and the maximum extent of the instanced glyphs.
+// HarfBuzz equivalent: hb-ot-hmtx-table.hh:74-138 (subset_update_header);
+// for glyf the instanced metrics are not computed yet (textshape#8), the
+// extents stay as they are then.
 func (p *Plan) subsetMtxHeader(builder *FontBuilder, tag ot.Tag, numLongMetrics int) error {
 	data, err := p.source.TableData(tag)
 	if err != nil || len(data) < 36 {
@@ -65,8 +68,63 @@ func (p *Plan) subsetMtxHeader(builder *FontBuilder, tag ot.Tag, numLongMetrics 
 	}
 	out := append([]byte(nil), data...)
 	binary.BigEndian.PutUint16(out[34:], uint16(numLongMetrics))
+
+	if p.IsInstanced() {
+		horizontal := tag == ot.TagHhea
+		fields := []mvarField{
+			{ot.MakeTag('h', 'c', 'r', 's'), 18, true}, // caretSlopeRise
+			{ot.MakeTag('h', 'c', 'r', 'n'), 20, true}, // caretSlopeRun
+			{ot.MakeTag('h', 'c', 'o', 'f'), 22, true}, // caretOffset
+		}
+		if !horizontal {
+			fields = []mvarField{
+				{ot.MakeTag('v', 'c', 'r', 's'), 18, true},
+				{ot.MakeTag('v', 'c', 'r', 'n'), 20, true},
+				{ot.MakeTag('v', 'c', 'o', 'f'), 22, true},
+			}
+		}
+		p.applyMvarDeltas(p.parseMvar(), out, fields)
+
+		if m := p.instMetrics; m != nil {
+			mtxMap, bounds := m.hmtxMap, m.boundsWidth
+			if !horizontal {
+				mtxMap, bounds = m.vmtxMap, m.boundsHeight
+			}
+			empty := true
+			minLsb, minRsb, maxExtent := 0x7FFF, 0x7FFF, -0x7FFF
+			maxAdv := uint(0)
+			for gid, e := range mtxMap {
+				maxAdv = max(maxAdv, e.advance)
+				if bounds[gid] != noBounds {
+					empty = false
+					// Unsigned arithmetic in HarfBuzz, converted to int.
+					rsb := int(int32(uint32(e.advance) - uint32(e.sb) - bounds[gid]))
+					extent := int(int32(uint32(e.sb) + bounds[gid]))
+					minLsb = min(minLsb, e.sb)
+					minRsb = min(minRsb, rsb)
+					maxExtent = max(maxExtent, extent)
+				}
+			}
+			binary.BigEndian.PutUint16(out[10:], uint16(maxAdv))
+			if !empty {
+				binary.BigEndian.PutUint16(out[12:], uint16(int16(minLsb)))
+				binary.BigEndian.PutUint16(out[14:], uint16(int16(minRsb)))
+				binary.BigEndian.PutUint16(out[16:], uint16(int16(maxExtent)))
+			}
+		}
+	}
 	builder.AddTable(tag, out)
 	return nil
+}
+
+// instancedMtx returns the metric of an old glyph from the instanced
+// metrics: glyphs without an entry keep their metrics without variations.
+// HarfBuzz equivalent: hmtxvmtx::subset in hb-ot-hmtx-table.hh:222-235
+func (p *Plan) instancedMtx(mtxMap map[ot.GlyphID]mtxEntry, oldGID ot.GlyphID, fallback mtxMetric) (uint16, int16) {
+	if e, ok := mtxMap[p.glyphMap[oldGID]]; ok {
+		return uint16(e.advance), int16(e.sb)
+	}
+	return fallback(oldGID)
 }
 
 // subsetHmtx writes hmtx and hhea. When axes are pinned, the advances
@@ -76,6 +134,9 @@ func (p *Plan) subsetHmtx(builder *FontBuilder) error {
 		return ErrMissingTable
 	}
 	data, n := p.subsetMtx(func(oldGID ot.GlyphID) (uint16, int16) {
+		if p.instMetrics != nil {
+			return p.instancedMtx(p.instMetrics.hmtxMap, oldGID, p.hmtx.GetMetrics)
+		}
 		adv, lsb := p.hmtx.GetMetrics(oldGID)
 		if p.IsInstanced() {
 			adv = p.GetInstancedAdvance(oldGID)
@@ -103,8 +164,14 @@ func (p *Plan) subsetVmtx(builder *FontBuilder) error {
 	if err != nil {
 		return nil
 	}
-	out, n := p.subsetMtx(func(oldGID ot.GlyphID) (uint16, int16) {
+	noVar := func(oldGID ot.GlyphID) (uint16, int16) {
 		return vmtx.GetAdvanceHeight(oldGID), vmtx.GetTsb(oldGID)
+	}
+	out, n := p.subsetMtx(func(oldGID ot.GlyphID) (uint16, int16) {
+		if p.instMetrics != nil {
+			return p.instancedMtx(p.instMetrics.vmtxMap, oldGID, noVar)
+		}
+		return noVar(oldGID)
 	})
 	builder.AddTable(ot.TagVmtx, out)
 	if p.input.ShouldDropTable(ot.TagVhea) {
@@ -115,10 +182,11 @@ func (p *Plan) subsetVmtx(builder *FontBuilder) error {
 
 // subsetHead copies head. For a font with glyf, indexToLocFormat is set to
 // the format of the new loca table.
+// An instance without glyf gets the bounding box of the instanced glyphs.
 // HarfBuzz equivalent: OT/glyf/glyf-helpers.hh:54-84
-// (_add_head_and_set_loca_version), hb-ot-head-table.hh (head::subset);
-// the instancing branch (bounding box and flags from the instanced
-// glyphs) is not ported.
+// (_add_head_and_set_loca_version), hb-ot-head-table.hh:63-85
+// (head::subset); the instancing branch of glyf (bounding box and flags
+// from the instanced glyphs) is not ported.
 func (p *Plan) subsetHead(builder *FontBuilder, hasGlyf, useShortLoca bool) error {
 	data, err := p.source.TableData(ot.TagHead)
 	if err != nil || len(data) < 54 {
@@ -131,6 +199,11 @@ func (p *Plan) subsetHead(builder *FontBuilder, hasGlyf, useShortLoca bool) erro
 			format = 0
 		}
 		binary.BigEndian.PutUint16(out[50:], format)
+	} else if m := p.instMetrics; m != nil {
+		binary.BigEndian.PutUint16(out[36:], uint16(int16(m.head.xMin)))
+		binary.BigEndian.PutUint16(out[38:], uint16(int16(m.head.yMin)))
+		binary.BigEndian.PutUint16(out[40:], uint16(int16(m.head.xMax)))
+		binary.BigEndian.PutUint16(out[42:], uint16(int16(m.head.yMax)))
 	}
 	builder.AddTable(ot.TagHead, out)
 	return nil

@@ -83,6 +83,14 @@ const (
 	// source font instead of clearing the bits of blocks without a
 	// retained codepoint, like HB_SUBSET_FLAGS_NO_PRUNE_UNICODE_RANGES.
 	FlagNoPruneUnicodeRanges
+
+	// FlagDowngradeCFF2 writes a full instance of a CFF2 font as a
+	// CID-keyed CFF table (ROS Adobe-Identity-0, CID = glyph ID), like
+	// HB_SUBSET_FLAGS_DOWNGRADE_CFF2. The CharStrings are
+	// desubroutinized and carry the advance widths CFF needs. Use it
+	// where CFF2 is not understood, such as in PDF (FontFile3 with
+	// CIDFontType0C). Without a full instance it has no effect.
+	FlagDowngradeCFF2
 )
 
 // NewInput creates a new subset input configuration.

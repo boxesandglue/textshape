@@ -203,13 +203,6 @@ func TestCFFCharStringInterpreter(t *testing.T) {
 	t.Logf("Used local subrs: %d", len(interp.UsedLocalSubrs))
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 func TestCFFSubsetRetainGIDs(t *testing.T) {
 	fontPath := testutil.FindTestFont("SourceSansPro-Regular.otf")
 	if fontPath == "" {
@@ -348,7 +341,7 @@ func TestCFFClosureSyntheticSharedStack(t *testing.T) {
 	// Verify computeTotalHintCount with shared stack
 	localBias := calcSubrBias(len(localSubrs))   // 107
 	globalBias := calcSubrBias(len(globalSubrs)) // 107
-	hintCount := computeTotalHintCount(charstring, globalSubrs, localSubrs, globalBias, localBias)
+	hintCount := computeTotalHintCount(charstring, globalSubrs, localSubrs, globalBias, localBias, nil)
 	if hintCount != 2 {
 		t.Errorf("computeTotalHintCount = %d, want 2", hintCount)
 	}
@@ -398,7 +391,7 @@ func TestCFFClosureSyntheticSharedStack(t *testing.T) {
 	}
 
 	nestedLocalBias := calcSubrBias(len(nestedLocalSubrs))
-	nestedHintCount := computeTotalHintCount(nestedCharstring, globalSubrs, nestedLocalSubrs, globalBias, nestedLocalBias)
+	nestedHintCount := computeTotalHintCount(nestedCharstring, globalSubrs, nestedLocalSubrs, globalBias, nestedLocalBias, nil)
 	if nestedHintCount != 2 {
 		t.Errorf("nested computeTotalHintCount = %d, want 2", nestedHintCount)
 	}
@@ -596,7 +589,7 @@ func TestCFFSubrClosureWithHintsInSubroutines(t *testing.T) {
 	}
 
 	// Verify pre-condition: 'R' has hints only in subroutines
-	totalHints := computeTotalHintCount(cff.CharStrings[rGlyph], cff.GlobalSubrs, cff.LocalSubrs, globalBias, localBias)
+	totalHints := computeTotalHintCount(cff.CharStrings[rGlyph], cff.GlobalSubrs, cff.LocalSubrs, globalBias, localBias, nil)
 	if totalHints == 0 {
 		t.Fatal("Expected 'R' to have stem hints (defined in subroutines)")
 	}
@@ -642,7 +635,7 @@ func TestCFFSubrClosureWithHintsInSubroutines(t *testing.T) {
 	verifySubrRefs(t, "R", subCFF.CharStrings[rGlyph], subCFF.GlobalSubrs, subCFF.LocalSubrs, newGlobalBias, newLocalBias)
 
 	// Also verify hint count is preserved
-	subTotalHints := computeTotalHintCount(subCFF.CharStrings[rGlyph], subCFF.GlobalSubrs, subCFF.LocalSubrs, newGlobalBias, newLocalBias)
+	subTotalHints := computeTotalHintCount(subCFF.CharStrings[rGlyph], subCFF.GlobalSubrs, subCFF.LocalSubrs, newGlobalBias, newLocalBias, nil)
 	if subTotalHints != totalHints {
 		t.Errorf("Hint count mismatch: original=%d, subset=%d", totalHints, subTotalHints)
 	}

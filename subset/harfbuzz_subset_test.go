@@ -154,9 +154,9 @@ var hbSubsetTestFiles = []string{
 // Baseline 2026-11-28 for the variable font suites (textshape#6-#8):
 // FeatureVariations are not instanced (feature_variation*,
 // instance_feature_variations), layout deltas of pinned axes only for full
-// instances (gdef/value_format_partial_instance, instantiate_gvar_padding,
-// post_apply_mvar_delta), name is not updated for
-// instances (STAT/fvar name IDs).
+// instances (gdef/value_format_partial_instance, instantiate_gvar_padding),
+// name is not updated for instances (STAT/fvar name IDs).
+// post_apply_mvar_delta passes since MVAR is applied (2026-11-28).
 var hbSubsetKnownFailures = map[string]int{
 	"empty_region_vardata":                       1,
 	"feature_variation_instance_collect_lookups": 1,
@@ -166,7 +166,6 @@ var hbSubsetKnownFailures = map[string]int{
 	"instantiate_cff2_partial":                   4,
 	"instantiate_gvar_padding":                   1,
 	"layout.notonastaliqurdu":                    4,
-	"post_apply_mvar_delta":                      1,
 	"value_format_partial_instance":              2,
 }
 
@@ -196,10 +195,17 @@ var hbSubsetPlanKnownFailures = map[string]int{
 // (cff-full-font, cff-japanese). layout.gsub3 "*" misses the cmap 14
 // variation selector glyphs (see hbSubsetPlanKnownFailures), which
 // renumbers the subrs, with and without retain-gids.
+//
+// downgrade_cff2 (2026-11-28): the expected CFF has two CharStrings in
+// which HarfBuzz b45e6c7 merged a vertical line into a vlineto as a
+// horizontal one ("-293 -2 vlineto"). textshape follows the corrected
+// specializer of HarfBuzz main, whose regenerated expected file has
+// "-293 vlineto -2 vlineto" like textshape.
 var hbSubsetCFFKnownFailures = map[string]int{
-	"cff-full-font": 6,
-	"cff-japanese":  4,
-	"layout.gsub3":  2,
+	"cff-full-font":  6,
+	"cff-japanese":   4,
+	"downgrade_cff2": 1,
+	"layout.gsub3":   2,
 }
 
 // hbSubsetLayoutTables are the tables compared in the layout check.
@@ -222,26 +228,29 @@ var hbSubsetFontTables = []string{
 // Baseline 2026-11-28 (HarfBuzz b45e6c7): glyf, loca, head, maxp,
 // hmtx/hhea, vmtx/vhea and OS/2 follow hb-subset for fonts that are not
 // instanced, fvar, avar, STAT, MVAR and cvar are copied like hb-subset
-// does without instancing, gvar, HVAR and VVAR are subset. Remaining:
-// CFF2 is dropped (textshape#6), the instancing branches (fvar/avar/STAT/MVAR of
-// partial instances, STAT of full instances, bounding boxes,
-// hhea extents, MVAR deltas, xAvgCharWidth, side bearings of instanced
-// glyphs) are not ported (textshape#8), and layout.gsub3 "*" misses the
-// cmap 14 glyphs (see hbSubsetPlanKnownFailures).
+// does without instancing, gvar, HVAR and VVAR are subset, and so is
+// CFF2 (2026-11-28, all CFF2 tables byte-identical). Full instances of
+// CFF2 fonts (2026-11-28): CFF2 flattened, hmtx/vmtx/hhea/vhea/head/OS/2
+// from the instanced glyphs, MVAR deltas in OS/2, hhea, vhea and post;
+// the instantiate_cff2* suites fail only on STAT, and so does
+// downgrade_cff2 (2026-11-28, its CFF see hbSubsetCFFKnownFailures).
+// Remaining: CFF2 of
+// partial instances, the instancing branches of fvar/avar/STAT (partial
+// instances, STAT of full instances) and of glyf (bounding boxes, side
+// bearings, maxp) are not ported (textshape#8), and layout.gsub3 "*"
+// misses the cmap 14 glyphs (see hbSubsetPlanKnownFailures).
 var hbSubsetTablesKnownFailures = map[string]int{
-	"32bit_var_store":                            16,
 	"apply_cvar_delta":                           4,
 	"avar2_full_instance":                        1,
-	"collect_name_ids":                           1,
 	"empty_region_vardata":                       1,
 	"feature_variation_instance_collect_lookups": 1,
 	"feature_variations_partial_instance":        2,
 	"full_instance":                              4,
 	"gdef_partial_instance":                      1,
-	"iftb_requirements":                          1,
 	"instance_comp_glyph_empty_child":            1,
 	"instance_feature_variations":                2,
 	"instance_no_double_free":                    2,
+	"downgrade_cff2":                             1,
 	"instantiate_base":                           1,
 	"instantiate_cff2":                           1,
 	"instantiate_cff2_partial":                   4,
@@ -249,7 +258,6 @@ var hbSubsetTablesKnownFailures = map[string]int{
 	"instantiate_cff2_update_metrics":            2,
 	"instantiate_glyf":                           4,
 	"instantiate_gvar_padding":                   1,
-	"layout.gdef-varstore":                       12,
 	"layout.gsub3":                               2,
 	"mvar_full_instance":                         2,
 	"pin_all_at_default":                         2,
@@ -390,7 +398,7 @@ func compareHBSubsetRawTables(out []byte, expected, diffDir, prefix string) ([]o
 }
 
 // sameHBSubsetCFFBytes reports whether our subset and the expected font
-// both have a CFF table and the two are byte-identical.
+// both have a CFF or a CFF2 table and the two are byte-identical.
 func sameHBSubsetCFFBytes(out []byte, expected string) bool {
 	expData, err := os.ReadFile(expected)
 	if err != nil {
@@ -401,9 +409,15 @@ func sameHBSubsetCFFBytes(out []byte, expected string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	e, errE := expFont.TableData(ot.TagCFF)
-	a, errA := actFont.TableData(ot.TagCFF)
-	return errE == nil && errA == nil && bytes.Equal(e, a)
+	for _, tag := range []ot.Tag{ot.TagCFF, ot.TagCFF2} {
+		e, errE := expFont.TableData(tag)
+		if errE != nil {
+			continue
+		}
+		a, errA := actFont.TableData(tag)
+		return errA == nil && bytes.Equal(e, a)
+	}
+	return false
 }
 
 func (c *hbSubsetCase) label() string {
@@ -542,6 +556,8 @@ func applyHBSubsetProfile(input *Input, flags []string) (unsupported string) {
 			input.Flags |= FlagNoHinting
 		case "--no-prune-unicode-ranges":
 			input.Flags |= FlagNoPruneUnicodeRanges
+		case "--downgrade-cff2":
+			input.Flags |= FlagDowngradeCFF2
 		case "--glyph-names":
 			input.Flags |= FlagGlyphNames
 		case "--no-layout-closure":

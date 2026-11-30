@@ -169,8 +169,15 @@ func midpoint(a, b OutlinePoint) OutlinePoint {
 // GlyphOutline extracts the outline (path segments) for a glyph.
 // Returns the outline and true if the glyph has outline data.
 // For empty glyphs (e.g. space), returns an empty outline and false.
-// Supports both TrueType (glyf table, quadratic) and CFF (cubic) outlines.
+// Supports TrueType (glyf table, quadratic), CFF and CFF2 (cubic)
+// outlines. A variable font is drawn at its default location; for a CFF2
+// outline elsewhere, see CFF2.GlyphOutline.
 func (f *Face) GlyphOutline(gid GlyphID) (GlyphOutline, bool) {
+	if f.isCFF2 {
+		// HarfBuzz equivalent: OT::cff2::accelerator_t::get_path in
+		// hb-ot-cff2-table.cc:210-217 (no coords at the default location)
+		return f.getCFF2().GlyphOutline(gid, nil)
+	}
 	if f.isCFF {
 		// CFF outline extraction.
 		// HarfBuzz equivalent: OT::cff1::accelerator_t::get_path in hb-ot-cff1-table.cc:444-564

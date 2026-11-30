@@ -2,6 +2,7 @@ package ot
 
 import (
 	"encoding/binary"
+	"math"
 )
 
 // TagAvar is the table tag for the axis variations table.
@@ -144,4 +145,120 @@ func (a *Avar) MapCoords(coords []int) []int {
 		}
 	}
 	return result
+}
+
+// MapFloat maps a normalized coordinate of an axis through its segment
+// map, in float like HarfBuzz, with its error recovery for maps that do
+// not map -1, 0 and +1.
+// HarfBuzz equivalent: SegmentMaps::map_float in
+// hb-ot-var-avar-table.hh:147-243
+func (a *Avar) MapFloat(axisIndex int, value float32) float32 {
+	if a == nil || axisIndex < 0 || axisIndex >= a.axisCount {
+		return value
+	}
+	m := a.axisMaps[axisIndex].segments
+	from := func(i int) float32 { return float32(m[i].fromCoord) / 16384 }
+	to := func(i int) float32 { return float32(m[i].toCoord) / 16384 }
+
+	if len(m) < 2 {
+		if len(m) == 0 {
+			return value
+		}
+		return value - from(0) + to(0)
+	}
+
+	start, end := 0, len(m)
+	if from(start) == -1 && to(start) == -1 && from(start+1) == -1 {
+		start++
+	}
+	if from(end-1) == 1 && to(end-1) == 1 && from(end-2) == 1 {
+		end--
+	}
+
+	// Look for an exact match first.
+	i := start
+	for ; i < end; i++ {
+		if value == from(i) {
+			break
+		}
+	}
+	if i < end {
+		j := i
+		for ; j+1 < end; j++ {
+			if value != from(j+1) {
+				break
+			}
+		}
+		switch {
+		case i == j:
+			return to(i)
+		case i+2 == j:
+			return to(i + 1)
+		case value < 0:
+			return to(j)
+		case value > 0:
+			return to(i)
+		}
+		if abs32(to(i)) < abs32(to(j)) {
+			return to(i)
+		}
+		return to(j)
+	}
+
+	// Find the segment the value is in and interpolate.
+	for i = start; i < end; i++ {
+		if value < from(i) {
+			break
+		}
+	}
+	if i == start {
+		return value - from(start) + to(start)
+	}
+	if i == end {
+		return value - from(end-1) + to(end-1)
+	}
+	denom := from(i) - from(i-1)
+	return to(i-1) + ((to(i)-to(i-1))*(value-from(i-1)))/denom
+}
+
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// MapCoords2_14 maps normalized coordinates in place, rounding each
+// result to 2.14 (avar version 1 only).
+// HarfBuzz equivalent: avar::map_coords_2_14 in
+// hb-ot-var-avar-table.hh:620-640 (the avar2 part is not ported, ParseAvar
+// rejects version 2)
+func (a *Avar) MapCoords2_14(coords []float32) {
+	if a == nil {
+		return
+	}
+	for i := 0; i < min(len(coords), a.axisCount); i++ {
+		v := roundf32(a.MapFloat(i, coords[i]) * 16384)
+		coords[i] = float32(v) / 16384
+	}
+}
+
+// MapCoords16_16 maps 16.16 normalized coordinates in place (avar
+// version 1 only).
+// HarfBuzz equivalent: avar::map_coords_16_16 in
+// hb-ot-var-avar-table.hh:540-552
+func (a *Avar) MapCoords16_16(coords []int) {
+	if a == nil {
+		return
+	}
+	for i := 0; i < min(len(coords), a.axisCount); i++ {
+		coords[i] = int(roundf32(a.MapFloat(i, float32(coords[i])/65536) * 65536))
+	}
+}
+
+// roundf32 rounds like HarfBuzz' roundf for float: floorf(v + .5f),
+// towards +infinity at .5.
+// HarfBuzz equivalent: _hb_roundf in hb-algs.hh:343-350
+func roundf32(v float32) float32 {
+	return float32(math.Floor(float64(v + .5)))
 }

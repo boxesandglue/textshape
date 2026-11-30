@@ -57,6 +57,30 @@ func (p *Plan) Execute() ([]byte, error) {
 		builder.AddTable(ot.TagCFF, cffData)
 	}
 
+	// CFF2 is subset like CFF, its blends and ItemVariationStore stay; a
+	// full instance gets flattened CharStrings without variations, with
+	// FlagDowngradeCFF2 as a CFF table.
+	// HarfBuzz equivalent: OT::cff2::accelerator_subset_t::subset in
+	// hb-subset-cff2.cc:1928-1968
+	if p.source.HasTable(ot.TagCFF2) && !p.input.ShouldDropTable(ot.TagCFF2) {
+		if p.input.ShouldPassThrough(ot.TagCFF2) {
+			p.copyTable(builder, ot.TagCFF2)
+		} else {
+			if p.cff2 == nil {
+				return nil, fmt.Errorf("subset: CFF2 table: %w", p.cff2Err)
+			}
+			cff2Data, err := p.subsetCFF2()
+			if err != nil {
+				return nil, fmt.Errorf("subset: CFF2 table: %w", err)
+			}
+			if p.downgradeCFF2() {
+				builder.AddTable(ot.TagCFF, cff2Data)
+			} else {
+				builder.AddTable(ot.TagCFF2, cff2Data)
+			}
+		}
+	}
+
 	// Subset cmap
 	if err := p.subsetCmap(builder); err != nil {
 		return nil, err

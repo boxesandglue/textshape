@@ -262,8 +262,10 @@ func mapWdthToWidthClass(width float64) float64 {
 // the pinned wght and wdth axes, usFirstCharIndex and usLastCharIndex the
 // retained codepoints, and the ulUnicodeRange bits are cleared for blocks
 // without a retained codepoint unless FlagNoPruneUnicodeRanges is set.
-// HarfBuzz equivalent: hb-ot-os2-table.hh:310-375 (OS2::subset); the MVAR
-// deltas and xAvgCharWidth of the instancing branch are not ported.
+// An instance gets the MVAR deltas of the metrics fields and, when the
+// instanced metrics are known (not for glyf yet, textshape#8), the
+// average advance as xAvgCharWidth.
+// HarfBuzz equivalent: hb-ot-os2-table.hh:229-305 (OS2::subset)
 func (p *Plan) subsetOS2(builder *FontBuilder) {
 	if p.input.ShouldDropTable(ot.TagOS2) || !p.source.HasTable(ot.TagOS2) {
 		return
@@ -279,6 +281,37 @@ func (p *Plan) subsetOS2(builder *FontBuilder) {
 		return
 	}
 	out := append([]byte(nil), data[:size]...)
+
+	// HarfBuzz equivalent: hb-ot-os2-table.hh:236-269
+	if p.IsInstanced() {
+		mt := ot.MakeTag
+		fields := []mvarField{
+			{mt('h', 'a', 's', 'c'), 68, true},  // sTypoAscender
+			{mt('h', 'd', 's', 'c'), 70, true},  // sTypoDescender
+			{mt('h', 'l', 'g', 'p'), 72, true},  // sTypoLineGap
+			{mt('h', 'c', 'l', 'a'), 74, false}, // usWinAscent
+			{mt('h', 'c', 'l', 'd'), 76, false}, // usWinDescent
+			{mt('s', 'b', 'x', 's'), 10, true},  // ySubscriptXSize
+			{mt('s', 'b', 'y', 's'), 12, true},  // ySubscriptYSize
+			{mt('s', 'b', 'x', 'o'), 14, true},  // ySubscriptXOffset
+			{mt('s', 'b', 'y', 'o'), 16, true},  // ySubscriptYOffset
+			{mt('s', 'p', 'x', 's'), 18, true},  // ySuperscriptXSize
+			{mt('s', 'p', 'y', 's'), 20, true},  // ySuperscriptYSize
+			{mt('s', 'p', 'x', 'o'), 22, true},  // ySuperscriptXOffset
+			{mt('s', 'p', 'y', 'o'), 24, true},  // ySuperscriptYOffset
+			{mt('s', 't', 'r', 's'), 26, true},  // yStrikeoutSize
+			{mt('s', 't', 'r', 'o'), 28, true},  // yStrikeoutPosition
+		}
+		if binary.BigEndian.Uint16(out) >= 2 {
+			fields = append(fields,
+				mvarField{mt('x', 'h', 'g', 't'), 86, true}, // sxHeight
+				mvarField{mt('c', 'p', 'h', 't'), 88, true}) // sCapHeight
+		}
+		p.applyMvarDeltas(p.parseMvar(), out, fields)
+		if p.instMetrics != nil {
+			binary.BigEndian.PutUint16(out[2:], uint16(int16(calcAvgCharWidth(p.instMetrics.hmtxMap))))
+		}
+	}
 
 	// HarfBuzz equivalent: hb-ot-os2-table.hh:350-362 (user_axes_location
 	// of wght and wdth; only pinned axes are supported).

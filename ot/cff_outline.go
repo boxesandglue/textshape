@@ -10,6 +10,11 @@ import (
 // in hb-cff-interp-cs-common.hh and hb-cff1-interp-cs.hh
 type cffDrawInterpreter struct {
 	segments []Segment
+	// points64 holds the points of segments in float64 (two values per
+	// point) when keepPoints64 is set: HarfBuzz computes extents from
+	// the double values.
+	points64     []float64
+	keepPoints64 bool
 
 	// Argument stack. HarfBuzz uses double (number_t), we use float64.
 	// HarfBuzz equivalent: arg_stack_t in hb-cff-interp-common.hh:428
@@ -43,6 +48,10 @@ type cffDrawInterpreter struct {
 	// Width handling.
 	// HarfBuzz equivalent: processed_width, has_width in hb-cff1-interp-cs.hh:73-74
 	processedWidth bool
+
+	// cff2 holds the blend state of a CFF2 CharString, nil for CFF.
+	// HarfBuzz equivalent: cff2_cs_interp_env_t in hb-cff2-interp-cs.hh
+	cff2 *cff2BlendEnv
 
 	err bool
 }
@@ -499,6 +508,22 @@ func (di *cffDrawInterpreter) execute(data []byte) {
 			// Return from subroutine.
 			return
 
+		// HarfBuzz: cff2_cs_opset_t::process_op OpCode_blendcs and
+		// OpCode_vsindexcs in hb-cff2-interp-cs.hh:255-270
+		case csBlend:
+			if di.cff2 == nil {
+				di.clearArgs()
+				break
+			}
+			di.processBlendOp()
+
+		case csVsindex:
+			if di.cff2 == nil {
+				di.clearArgs()
+				break
+			}
+			di.processVsindexOp()
+
 		case csEndchar:
 			// End of CharString.
 			// HarfBuzz: cff1_cs_opset_t::process_op OpCode_endchar
@@ -516,6 +541,9 @@ func (di *cffDrawInterpreter) execute(data []byte) {
 
 // emitMoveTo adds a MoveTo segment at the current point.
 func (di *cffDrawInterpreter) emitMoveTo() {
+	if di.keepPoints64 {
+		di.points64 = append(di.points64, di.x, di.y)
+	}
 	di.segments = append(di.segments, Segment{
 		Op:   SegmentMoveTo,
 		Args: [3]OutlinePoint{{float32(di.x), float32(di.y)}},
@@ -524,6 +552,9 @@ func (di *cffDrawInterpreter) emitMoveTo() {
 
 // emitLineTo adds a LineTo segment at the current point.
 func (di *cffDrawInterpreter) emitLineTo() {
+	if di.keepPoints64 {
+		di.points64 = append(di.points64, di.x, di.y)
+	}
 	di.segments = append(di.segments, Segment{
 		Op:   SegmentLineTo,
 		Args: [3]OutlinePoint{{float32(di.x), float32(di.y)}},
@@ -533,6 +564,9 @@ func (di *cffDrawInterpreter) emitLineTo() {
 // emitCubicTo adds a CubeTo segment and updates the current point.
 // HarfBuzz equivalent: PATH::curve in cff1_path_procs_path_t (hb-ot-cff1-table.cc:504-511)
 func (di *cffDrawInterpreter) emitCubicTo(pt1x, pt1y, pt2x, pt2y, pt3x, pt3y float64) {
+	if di.keepPoints64 {
+		di.points64 = append(di.points64, pt1x, pt1y, pt2x, pt2y, pt3x, pt3y)
+	}
 	di.segments = append(di.segments, Segment{
 		Op: SegmentCubeTo,
 		Args: [3]OutlinePoint{

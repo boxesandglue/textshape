@@ -310,10 +310,13 @@ type Face struct {
 	fvar     *Fvar
 	glyf     *Glyf
 	cff      *CFF
+	cff2     *CFF2
 	glyfOnce sync.Once
 	cffOnce  sync.Once
+	cff2Once sync.Once
 	upem     uint16
 	isCFF    bool
+	isCFF2   bool
 }
 
 // NewFace creates a new Face from a Font, parsing required tables.
@@ -369,6 +372,9 @@ func NewFace(font *Font) (*Face, error) {
 
 	// Check if CFF font
 	f.isCFF = font.HasTable(TagCFF)
+	// HarfBuzz draws from glyf, then CFF2, then CFF
+	// (hb_ot_draw_glyph_or_fail in hb-ot-font.cc:894-925).
+	f.isCFF2 = !font.HasTable(TagGlyf) && font.HasTable(TagCFF2)
 
 	// Parse fvar (variable fonts)
 	if data, err := font.TableData(TagFvar); err == nil {
@@ -383,9 +389,17 @@ func (f *Face) Upem() uint16 {
 	return f.upem
 }
 
-// IsCFF returns true if the font uses CFF outlines.
+// IsCFF returns true if the font uses CFF or CFF2 outlines (cubic)
+// instead of TrueType outlines (quadratic). IsCFF2 tells the two apart.
 func (f *Face) IsCFF() bool {
-	return f.isCFF
+	return f.isCFF || f.isCFF2
+}
+
+// IsCFF2 returns true if the font draws its glyphs from a CFF2 table, the
+// outline format of variable OpenType/CFF fonts. Like HarfBuzz, a font
+// with both glyf and CFF2 draws from glyf and is not CFF2.
+func (f *Face) IsCFF2() bool {
+	return f.isCFF2
 }
 
 // GetHExtents returns horizontal font extents.
@@ -575,6 +589,24 @@ func (f *Face) getCFF() *CFF {
 		}
 	})
 	return f.cff
+}
+
+// getCFF2 returns the parsed CFF2 table, lazily initializing it.
+func (f *Face) getCFF2() *CFF2 {
+	f.cff2Once.Do(func() {
+		if f.isCFF2 {
+			if data, err := f.Font.TableData(TagCFF2); err == nil {
+				f.cff2, _ = ParseCFF2(data, f.Font.NumGlyphs())
+			}
+		}
+	})
+	return f.cff2
+}
+
+// CFF2 returns the parsed CFF2 table of a font whose outlines are CFF2,
+// nil otherwise.
+func (f *Face) CFF2() *CFF2 {
+	return f.getCFF2()
 }
 
 // LoadFaceFromData loads a font from byte data and returns a Face.
